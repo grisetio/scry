@@ -23,7 +23,7 @@ static bool refused(ScryPolicyDecision decision, const char *category, const cha
     scry_utf8_copy(f.target_id, sizeof(f.target_id), category);
     snprintf(f.summary, sizeof(f.summary), "%s %s: %.240s (%.200s)",
              deny ? "denied" : "recorded", category, target ?: "", decision.reason);
-    f.start_seq = f.end_seq = scry_ring_push_event(f.action_id, 0, "denied_effect", category, f.summary, NULL);
+    f.start_seq = f.end_seq = scry_ring_push_event(f.action_id, 0, "sandbox.denied", category, f.summary, NULL);
     scry_ring_push_finding(&f);
     return deny;
 }
@@ -53,7 +53,7 @@ static int probe_connect(int fd, const struct sockaddr *addr, socklen_t len) {
             }
             memcpy(proxy.sun_path, decision.redirect_path, bytes + 1);
             proxy.sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + bytes + 1);
-            scry_ring_push_event(scry_instrument_active_action(), 0, "sandbox_redirect", target, proxy.sun_path, NULL);
+            scry_ring_push_event(scry_instrument_causal_action(), 0, "sandbox.redirect", target, proxy.sun_path, NULL);
             return connect(fd, (const struct sockaddr *)&proxy, proxy.sun_len);
         }
     } else if (addr->sa_family == AF_INET || addr->sa_family == AF_INET6) {
@@ -68,7 +68,10 @@ static int probe_connect(int fd, const struct sockaddr *addr, socklen_t len) {
         if (!inet_ntop(addr->sa_family, v6 ? (const void *)&b->sin6_addr : (const void *)&a->sin_addr,
                        ip, sizeof(ip))) return -1;
         snprintf(target, sizeof(target), v6 ? "[%s]:%u" : "%s:%u", ip, ntohs(v6 ? b->sin6_port : a->sin_port));
-        decision = scry_sandbox_global_eval_inet_connect(target);
+        int type = 0;
+        socklen_t size = sizeof(type);
+        decision = getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) == 0 && type == SOCK_STREAM
+            ? scry_sandbox_global_eval_inet_connect(target) : scry_sandbox_global_eval_effect("connect", target);
     } else return connect(fd, addr, len);
     if (!refused(decision, "connect", target)) return connect(fd, addr, len);
     errno = EACCES;

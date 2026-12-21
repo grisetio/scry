@@ -23,6 +23,23 @@ static int connect_unix(const char *path) {
 @implementation ProbeCanvas {
     NSInteger scrolls;
 }
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    NSAppearanceName name = [self.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameAccessibilityHighContrastAqua,
+        NSAppearanceNameAccessibilityHighContrastDarkAqua]];
+    BOOL high = [name isEqual:NSAppearanceNameAccessibilityHighContrastAqua] ||
+                [name isEqual:NSAppearanceNameAccessibilityHighContrastDarkAqua];
+    NSColor *color = high ? NSColor.greenColor : [name isEqual:NSAppearanceNameDarkAqua] ? NSColor.redColor : NSColor.blueColor;
+    [color setFill];
+    NSRectFill(NSMakeRect(464, 12, 12, 12));
+    [(self.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft ?
+        NSColor.greenColor : NSColor.redColor) setFill];
+    NSRectFill(NSMakeRect(464, 36, 12, 12));
+    [(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast ?
+        NSColor.greenColor : NSColor.redColor) setFill];
+    NSRectFill(NSMakeRect(464, 60, 12, 12));
+}
 - (void)scrollWheel:(NSEvent *)event {
     if (event.scrollingDeltaY != 0) scrolls++;
 }
@@ -46,7 +63,14 @@ static int connect_unix(const char *path) {
     NSWindow *window;
     NSTextField *label, *field;
     NSButton *increment;
-    NSInteger counter, selected, response, timerCount, effects, stars;
+    NSStatusItem *statusItem;
+    NSPopover *popover;
+    NSView *retainedView;
+    NSWindow *noiseWindow;
+    CALayer *pulse;
+    NSInteger modalTimerCount;
+    NSEventModifierFlags flags;
+    NSInteger counter, selected, response, timerCount, effects, stars, flagged;
     double dateSeconds, referenceSeconds;
 }
 - (NSButton *)button:(NSString *)title x:(CGFloat)x y:(CGFloat)y selector:(SEL)action {
@@ -56,8 +80,76 @@ static int connect_unix(const char *path) {
     [window.contentView addSubview:button];
     return button;
 }
+- (void)toggle:(NSButton *)button {
+    if (popover.shown) [popover performClose:nil];
+    else [popover showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
+}
+- (void)popupTest {
+    statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    statusItem.button.title = @"T";
+    statusItem.button.accessibilityIdentifier = @"toggle";
+    statusItem.button.target = self;
+    statusItem.button.action = @selector(toggle:);
+    popover = [NSPopover new];
+    popover.behavior = NSPopoverBehaviorTransient;
+    NSViewController *controller = [NSViewController new];
+    controller.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 220, 140)];
+    NSTextField *popupLabel = [NSTextField labelWithString:@"Inside"];
+    popupLabel.accessibilityIdentifier = @"popup-label";
+    popupLabel.frame = NSMakeRect(30, 30, 160, 40);
+    [controller.view addSubview:popupLabel];
+    popover.contentViewController = controller;
+}
+- (void)flash:(id)sender {
+    (void)sender;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    pulse.backgroundColor = NSColor.redColor.CGColor;
+    [CATransaction commit];
+    CFRunLoopObserverRef restore = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, false, 2000002,
+        ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
+            (void)observer;
+            (void)activity;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            self->pulse.backgroundColor = NSColor.greenColor.CGColor;
+            [CATransaction commit];
+            [CATransaction flush];
+        });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), restore, kCFRunLoopCommonModes);
+    CFRelease(restore);
+}
+- (void)noise:(id)sender {
+    (void)sender;
+    const size_t size = 1280;
+    CGFloat points = size / window.backingScaleFactor;
+    NSRect rect = NSMakeRect(0, 0, points, points);
+    noiseWindow = [[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskBorderless
+                                               backing:NSBackingStoreBuffered defer:NO];
+    noiseWindow.title = @"Large capture";
+    CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, size, size, 8, size * 4, colors, kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(colors);
+    arc4random_buf(CGBitmapContextGetData(ctx), size * size * 4);
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    noiseWindow.contentView.wantsLayer = YES;
+    CALayer *layer = [CALayer layer];
+    layer.frame = rect;
+    layer.contents = (__bridge id)image;
+    CGImageRelease(image);
+    [noiseWindow.contentView.layer addSublayer:layer];
+    [noiseWindow orderFront:nil];
+}
+- (void)retainDetached:(id)sender {
+    (void)sender;
+    retainedView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 5, 5)];
+    retainedView.wantsLayer = YES;
+    [window.contentView setNeedsDisplay:YES];
+}
 - (void)increment:(id)sender {
     (void)sender;
+    flags = NSApp.currentEvent.modifierFlags;
     label.stringValue = [NSString stringWithFormat:@"Count %ld", (long)++counter];
 }
 - (void)select:(NSSegmentedControl *)sender {
@@ -86,6 +178,10 @@ static int connect_unix(const char *path) {
     struct sockaddr_in local = {.sin_len = sizeof(local), .sin_family = AF_INET, .sin_port = htons(1),
                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     if (connect(fd, (struct sockaddr *)&local, sizeof(local)) < 0 && errno == EACCES) effects |= 16;
+    close(fd);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    local.sin_port = htons(atoi(getenv("SCRY_TEST_PORT")));
+    if (connect(fd, (struct sockaddr *)&local, sizeof(local)) == 0) effects |= 8192;
     close(fd);
     pid_t pid;
     char *args[] = {"/usr/bin/true", NULL};
@@ -128,6 +224,11 @@ static int connect_unix(const char *path) {
 }
 - (void)schedule:(id)sender {
     (void)sender;
+    NSTimer *modalOnly = [NSTimer timerWithTimeInterval:0.001 repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        self->modalTimerCount++;
+    }];
+    [NSRunLoop.mainRunLoop addTimer:modalOnly forMode:NSModalPanelRunLoopMode];
     dateSeconds = NSDate.date.timeIntervalSince1970;
     referenceSeconds = NSDate.timeIntervalSinceReferenceDate;
     NSTimer *cancel = [NSTimer scheduledTimerWithTimeInterval:0.0001 repeats:NO block:^(NSTimer *timer) {
@@ -144,9 +245,15 @@ static int connect_unix(const char *path) {
 - (void)violation:(id)sender {
     (void)sender;
     NSView *detached = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+    detached.accessibilityIdentifier = @"detached";
+    NSTextField *workerLabel = [NSTextField labelWithString:@"Initial"];
+    workerLabel.accessibilityIdentifier = @"worker-label";
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [detached setNeedsDisplay:YES];
+        [detached setNeedsLayout:YES];
+        [detached setFrame:NSMakeRect(0, 0, 8, 8)];
+        [workerLabel setStringValue:@"Updated"];
         dispatch_semaphore_signal(done);
     });
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
@@ -157,8 +264,15 @@ static int connect_unix(const char *path) {
     stars++;
     label.stringValue = field.stringValue;
 }
+- (void)toggleFlag:(NSButton *)sender {
+    flagged = sender.state == NSControlStateValueOn ? 1 : 0;
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+    if (getenv("SCRY_TEST_POPOVER")) {
+        [self popupTest];
+        return;
+    }
     NSRect rect = NSMakeRect(0, 0, 480, 340);
     window = [[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
                                          backing:NSBackingStoreBuffered defer:NO];
@@ -166,7 +280,32 @@ static int connect_unix(const char *path) {
     window.title = @"Probe AppKit";
     window.contentView = [[ProbeCanvas alloc] initWithFrame:rect];
     window.contentView.wantsLayer = YES;
+    window.contentView.accessibilityIdentifier = @"canvas";
+    pulse = [CALayer layer];
+    pulse.frame = CGRectMake(4, 8, 12, 72);
+    pulse.backgroundColor = NSColor.greenColor.CGColor;
+    [window.contentView.layer addSublayer:pulse];
     increment = [self button:@"Increment" x:12 y:286 selector:@selector(increment:)];
+    increment.toolTip = @"Add one";
+    [self button:@"Film" x:228 y:50 selector:@selector(flash:)].frame = NSMakeRect(228, 50, 90, 32);
+    [self button:@"Retain" x:228 y:10 selector:@selector(retainDetached:)].frame = NSMakeRect(228, 10, 90, 32);
+    [self button:@"Noise" x:340 y:186 selector:@selector(noise:)].frame = NSMakeRect(340, 186, 90, 32);
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(335, 145, 84, 18)];
+    box.clipsToBounds = YES;
+    box.accessibilityIdentifier = @"box";
+    [window.contentView addSubview:box];
+    NSTextField *cropped = [NSTextField labelWithString:@"Not enough width for this label"];
+    cropped.frame = NSMakeRect(20, -3, 70, 21);
+    cropped.cell.usesSingleLineMode = YES;
+    cropped.accessibilityIdentifier = @"short";
+    [box addSubview:cropped];
+    NSView *rule = [[NSView alloc] initWithFrame:NSMakeRect(4, 0, 60, 1)];
+    rule.accessibilityIdentifier = @"hairline";
+    rule.wantsLayer = YES;
+    rule.layer.shouldRasterize = YES;
+    rule.layer.rasterizationScale = 1.5;
+    rule.layer.cornerRadius = 0.5;
+    [box addSubview:rule];
     [self button:@"Disabled" x:160 y:286 selector:@selector(increment:)].enabled = NO;
     [self button:@"Dialog" x:308 y:286 selector:@selector(modal:)];
     [self button:@"Effects" x:12 y:240 selector:@selector(effects:)];
@@ -189,8 +328,13 @@ static int connect_unix(const char *path) {
     segments.selectedSegment = 0;
     [window.contentView addSubview:segments];
     label = [NSTextField labelWithString:@"Count 0"];
-    label.frame = NSMakeRect(20, 150, 300, 24);
+    label.frame = NSMakeRect(20, 150, 170, 24);
     [window.contentView addSubview:label];
+    NSButton *flag = [NSButton checkboxWithTitle:@"Flag" target:self action:@selector(toggleFlag:)];
+    [flag sizeToFit];
+    flag.frame = NSMakeRect(200, 152, NSWidth(flag.frame), NSHeight(flag.frame));
+    flag.accessibilityIdentifier = @"flag";
+    [window.contentView addSubview:flag];
     field = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 104, 264, 28)];
     field.accessibilityIdentifier = @"editor";
     field.target = self;
@@ -215,6 +359,8 @@ int main(void) {
     @autoreleasepool {
         printf("preflight accessibility=%d screen_capture=%d\n", AXIsProcessTrusted(), CGPreflightScreenCaptureAccess());
         fflush(stdout);
+        const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
+        if (getenv("SCRY_PROBE_SOCKET") || (inserted && strstr(inserted, "libscry_probe.dylib"))) return 25;
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
 #ifdef SCRY_STATIC

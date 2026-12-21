@@ -9,7 +9,7 @@ extern void scry_sandbox_cancel_timers(void);
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static ScryProbeConfig config;
 static atomic_bool active;
-static atomic_uint evidence;
+static atomic_uint evidence, nominalHz;
 static bool installed;
 static uint64_t epoch;
 static id launchObserver;
@@ -61,7 +61,7 @@ ScryFidelityLedger scry_probe_fidelity_ledger(ScryCapturePath path, bool success
     return (ScryFidelityLedger){
         .stage = SCRY_STAGE_LAYOUT, .input_path = SCRY_INPUT_IN_PROCESS, .capture_path = path,
         .time_source = scry_clock_is_virtual_active() ? SCRY_TIME_VIRTUAL : SCRY_TIME_WALL,
-        .verified_mask = verified, .unverified_mask = all & ~verified, .backing_scale = scale
+        .verified_mask = verified, .unverified_mask = all & ~verified, .backing_scale = scale, .nominal_hz = nominalHz
     };
 }
 
@@ -92,9 +92,9 @@ static void emit(const char *line, size_t length, void *unused) {
     scry_ipc_send_line(line, length);
 }
 
-static void request(int64_t id, const char *op, json_t *params, void *unused) {
+static void request(int64_t id, uint64_t action_id, const char *op, json_t *params, void *unused) {
     (void)unused;
-    scry_driver_handle_request(id, op, params);
+    scry_driver_handle_request(id, action_id, op, params);
 }
 
 static void stop_locked(void) {
@@ -130,13 +130,17 @@ static int activate_locked(void) {
     scry_sandbox_hooks_install();
     scry_driver_init(!config.disable_offscreen);
     scry_instrument_install(config.stall_threshold_ms);
+    nominalHz = (uint32_t)NSScreen.mainScreen.maximumFramesPerSecond ?: 60;
     if (!config.socket_path || !*config.socket_path) return 0;
     const char *mode = config.sandbox_mode == SCRY_SANDBOX_DENY ? "deny" :
                        config.sandbox_mode == SCRY_SANDBOX_RECORD ? "record" : "off";
-    json_t *hello = json_pack("{s:i,s:s,s:i,s:s,s:s,s:f,s:b,s:s,s:b,s:i}",
+    int capabilities = SCRY_CAP_GEOMETRY | SCRY_CAP_SEMANTICS | SCRY_CAP_CA_COMMITS |
+                       SCRY_CAP_SCHEDULE | SCRY_CAP_LAYER_PIXELS | SCRY_CAP_MODALS;
+    json_t *hello = json_pack("{s:i,s:s,s:i,s:s,s:s,s:f,s:b,s:s,s:b,s:i,s:s,s:i,s:i}",
         "v", SCRY_IPC_VERSION, "type", "hello", "pid", getpid(), "bundle_id", scry_driver_bundle_id(),
         "stage", "layout", "backing_scale", scry_driver_backing_scale(), "offscreen", !config.disable_offscreen,
-        "sandbox", mode, "posix_interpose", scry_probe_has_posix_interpose(), "abi_version", SCRY_PROBE_ABI_VERSION);
+        "sandbox", mode, "posix_interpose", scry_probe_has_posix_interpose(), "abi_version", SCRY_PROBE_ABI_VERSION,
+        "host", "local", "nominal_hz", (int)nominalHz, "capabilities", capabilities);
     int rc = hello ? scry_ipc_start(config.socket_path, config.auth_token, hello, request, NULL) : -ENOMEM;
     json_decref(hello);
     if (rc) return rc;
@@ -177,13 +181,14 @@ static int start_locked(const ScryProbeConfig *cfg, bool defer) {
     active = true;
     uint64_t generation = ++epoch;
     if (defer || !pthread_main_np()) {
-        launchObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification
+        launchObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification
             object:nil queue:nil usingBlock:^(NSNotification *note) {
                 (void)note;
                 deferred_start(generation);
             }];
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ deferred_start(generation); });
-        CFRunLoopWakeUp(CFRunLoopGetMain());
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            deferred_start(generation);
+        });
         return 0;
     }
     rc = activate_locked();
@@ -205,6 +210,28 @@ static bool flag(const char *name) {
     return value && !strcmp(value, "1");
 }
 
+static int clear_launch_environment(void) {
+    if (unsetenv("SCRY_PROBE_SOCKET")) return -errno;
+    const char *libs = getenv("DYLD_INSERT_LIBRARIES");
+    if (!libs) return 0;
+    char *copy = strdup(libs);
+    if (!copy) return -ENOMEM;
+    char *cursor = copy, *output = copy, *entry;
+    while ((entry = strsep(&cursor, ":"))) {
+        const char *slash = strrchr(entry, '/');
+        if (!*entry || !strcmp(slash ? slash + 1 : entry, "libscry_probe.dylib")) continue;
+        size_t len = strlen(entry);
+        if (output != copy) *output++ = ':';
+        memmove(output, entry, len);
+        output += len;
+    }
+    *output = '\0';
+    int rc = *copy ? setenv("DYLD_INSERT_LIBRARIES", copy, 1) : unsetenv("DYLD_INSERT_LIBRARIES");
+    int error = rc ? -errno : 0;
+    free(copy);
+    return error;
+}
+
 __attribute__((constructor))
 static void auto_start(void) {
     const char *socket = getenv("SCRY_PROBE_SOCKET");
@@ -219,14 +246,15 @@ static void auto_start(void) {
         cfg.evidence_dir = getenv("SCRY_PROBE_EVIDENCE_DIR");
         cfg.disable_offscreen = flag("SCRY_PROBE_DISABLE_OFFSCREEN");
         if (flag("SCRY_SANDBOX_ALLOW_OBJC_ONLY")) cfg.sandbox_flags = SCRY_SANDBOX_FLAG_ALLOW_OBJC_ONLY;
-        if (mode && !strcmp(mode, "record")) cfg.sandbox_mode = SCRY_SANDBOX_RECORD;
+        if (mode && (!strcmp(mode, "record") || !strcmp(mode, "observe"))) cfg.sandbox_mode = SCRY_SANDBOX_RECORD;
         else if (mode && !strcmp(mode, "off")) cfg.sandbox_mode = SCRY_SANDBOX_OFF;
-        else if (mode && strcmp(mode, "deny")) {
+        else if (mode && strcmp(mode, "deny") && strcmp(mode, "deny-default")) {
             fprintf(stderr, "scry: unknown SCRY_SANDBOX_MODE\n");
             _exit(EXIT_FAILURE);
         }
         pthread_mutex_lock(&lifecycle);
         int rc = start_locked(&cfg, true);
+        if (!rc) rc = clear_launch_environment();
         pthread_mutex_unlock(&lifecycle);
         if (rc) {
             fprintf(stderr, "scry: probe start failed (%d)\n", rc);

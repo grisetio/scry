@@ -79,6 +79,14 @@ typedef struct {
 } Pointer;
 
 typedef struct {
+    uint8_t *bytes, *pixels;
+    size_t length;
+    ScryFrameView view;
+} Image;
+
+typedef enum { SUPPORT_UNKNOWN, SUPPORTED, UNSUPPORTED } Support;
+
+typedef struct {
     pthread_mutex_t lock;
     uint64_t event_count, finding_count, reported;
     ScryEvent events[EVENT_CAP];
@@ -93,7 +101,7 @@ typedef struct Session {
     struct Session *next;
     char *name;
     char dir[SCRY_MAX_PATH], home[SCRY_MAX_PATH], log[SCRY_MAX_PATH];
-    char socket[SCRY_MAX_PATH], link[SCRY_MAX_PATH];
+    char socket[SCRY_MAX_PATH], link[SCRY_MAX_PATH], evidence[SCRY_MAX_PATH];
     State state;
     pid_t pid;
     int probe, timeout_ms;
@@ -106,18 +114,25 @@ typedef struct Session {
     ScryFidelityLedger ledger;
     ScryStage baseline_stage;
     uint32_t advertised;
+    Support look, metrics;
     ScryWorld *world;
     History *history;
     Tree bound, live;
     Pointer pointer;
     json_t *options, *hello, *exit_info, *journal, *films, *initial;
+    json_t *values, *reported_static, *samples;
 } Session;
+
+typedef enum { PHASE_IDLE, PHASE_SYNC, PHASE_ASYNC } Phase;
 
 typedef struct {
     Session *s;
     const char *cmd;
     json_t *args, *data, *deltas, *findings, *error, *ledger;
     uint64_t id, start, finding_start;
+    uint64_t dispatched, replied;
+    json_t *ambient;
+    Phase phase;
     char summary[SCRY_MAX_TEXT];
 } Action;
 
@@ -152,6 +167,7 @@ void session_prune(void);
 bool child_exited(Session *s);
 bool launch_options(Action *a, json_t *options);
 bool spawn_target(Action *a);
+bool resolve_glassd(char *out);
 void terminate_target(Session *s);
 bool build_target(Action *a, const char *cmd);
 void check_crash(Session *s);
@@ -162,32 +178,50 @@ json_t *session_status(Session *s);
 
 bool probe_hello(Action *a, int listener);
 json_t *probe_call(Action *a, const char *op, json_t *params);
+json_t *probe_optional(Action *a, const char *op, json_t *params);
 void probe_drain(Session *s);
 void probe_disconnect(Session *s);
 void probe_quit(Session *s);
 bool start_world(Action *a, json_t *initial);
 void world_command(Action *a);
+void world_step(Action *a, json_t *step);
 void cached_observations(Action *a);
 
 void world_event(void *ctx, const char *kind, const char *target, const char *detail, uint64_t ns);
 void ingest(Session *s, json_t *frame);
 void add_finding(Session *s, const ScryFinding *finding, const char *name);
 void defect(Action *a, ScryDefectCode code, ScrySeverity level, const ScryElementSnapshot *elem, const char *summary);
+void defect_named(Action *a, ScryDefectCode code, ScrySeverity level, const ScryElementSnapshot *elem, const char *summary);
 void collect_findings(Action *a, uint64_t from, uint64_t action_id);
 void history_command(Action *a);
-void analyze(Action *a, const Tree *before, const ScryElementSnapshot *target);
-void analyze_frame(Action *a, const ScryFrameView *frame);
+void analyze(Action *a, const Tree *before, const ScryElementSnapshot *target,
+             const ScryFrameView *frames, size_t frame_count);
+void analyze_frame(Action *a, const ScryFrameView *frame, int64_t window, bool implicit);
+void track_values(Action *a, const Tree *tree);
+void record_sample(Session *s, json_t *metrics, uint64_t action_id);
+void register_core_hooks(void);
 json_t *rect_json(ScryRect rect);
 ScryRect parse_rect(json_t *value);
 
 void tree_clear(Tree *tree);
 bool refresh(Action *a, bool bind);
+bool tree_changed(const Tree *a, const Tree *b);
+bool settle(Action *a, uint64_t budget_ms);
+void compare(Action *a, const Tree *before);
+bool world_activity(Session *s, uint64_t action_id);
+bool action_has_event(Session *s, uint64_t action_id, const char *kind);
+bool session_has_event(Session *s, const char *kind);
 const ScryElementSnapshot *by_ref(const Tree *tree, const char *ref);
 const ScryElementSnapshot *by_locator(const Tree *tree, const char *locator);
+const ScryElementSnapshot *lookup(const Tree *tree, const char *query);
 void see(Action *a);
 void act(Action *a, json_t *step);
 void perceive(Action *a);
 json_t *capture(Action *a, json_t *params);
+void image_release(Image *image);
+bool image_load(Action *a, Image *image, const char *path, json_t *frame);
+json_t *snapshot_frame(Action *a, Image *image, const char *tag);
+bool evidence_path(Session *s, char *out, size_t size, const char *tag, const char *suffix);
 
 json_t *journal_step(Action *a);
 void journal_finish(Action *a, json_t *step, bool record);

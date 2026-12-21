@@ -27,6 +27,7 @@ final class CalibrationController: NSObject, NSApplicationDelegate, NSWindowDele
     private var redo: NSButton!
     private var statusText: NSTextField!
     private var asyncText: NSTextField!
+    private var modalAlert: NSAlert?
     private var pollTimer: Timer?
     private var nextID = 0
     private var nextSequence = 0
@@ -76,7 +77,9 @@ final class CalibrationController: NSObject, NSApplicationDelegate, NSWindowDele
             NSApp.activate()
         }
         updateScale()
-        pollTimer = commonTimer(milliseconds: options.pollIntervalMS, action: #selector(pollNow), repeats: true)
+        window.makeFirstResponder(nil)
+        modalAlert = prepareModalAlert()
+        pollTimer = commonTimer(milliseconds: options.pollIntervalMS, action: #selector(timerPoll), repeats: true)
     }
 
     private func orderOffscreen(_ target: NSWindow) {
@@ -255,8 +258,15 @@ final class CalibrationController: NSObject, NSApplicationDelegate, NSWindowDele
         send(.state(seq: nextSequence, kind: kind))
     }
 
-    @objc private func pollNow() {
+    @objc private func timerPoll() {
         guard state.pollAllowed, !pollPending else { return }
+        nextTick += 1
+        pollPending = true
+        send(.poll(tick: nextTick))
+    }
+
+    @objc private func pollNow() {
+        guard state.pollAllowed else { return }
         nextTick += 1
         pollPending = true
         send(.poll(tick: nextTick))
@@ -309,17 +319,27 @@ final class CalibrationController: NSObject, NSApplicationDelegate, NSWindowDele
         return timer
     }
 
-    @objc private func openModal() {
-        guard !state.modalActive else { return }
-        state.modalActive = true
+    private func prepareModalAlert() -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Confirm calibration"
         alert.informativeText = "Apply the current calibration action?"
         alert.addButton(withTitle: "Confirm")
         alert.addButton(withTitle: "Cancel")
+        alert.layout()
         if options.offscreen {
-            alert.layout()
             alert.window.styleMask.remove(.titled)
+            orderOffscreen(alert.window)
+            alert.window.orderOut(nil)
+        }
+        return alert
+    }
+
+    @objc private func openModal() {
+        guard !state.modalActive else { return }
+        state.modalActive = true
+        let alert = modalAlert ?? prepareModalAlert()
+        modalAlert = alert
+        if options.offscreen {
             orderOffscreen(alert.window)
         }
         let race = plan.modalShift == 0 ? nil : commonTimer(milliseconds: 1, action: #selector(moveTarget))

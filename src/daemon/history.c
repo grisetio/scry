@@ -50,6 +50,19 @@ void defect(Action *a, ScryDefectCode code, ScrySeverity level,
     add_finding(a->s, &f, NULL);
 }
 
+void defect_named(Action *a, ScryDefectCode code, ScrySeverity level,
+                  const ScryElementSnapshot *elem, const char *summary) {
+    ScryFinding f = {.code = code, .severity = level, .action_id = a->id};
+    if (elem) {
+        f.region_pt = elem->frame_pt;
+        COPY(f.target_id, elem->identifier[0] ? elem->identifier : elem->ref);
+        COPY(f.source_loc, elem->source_loc);
+        COPY(f.ivar_name, elem->owning_ivar);
+    }
+    COPY(f.summary, summary);
+    add_finding(a->s, &f, NULL);
+}
+
 void ingest(Session *s, json_t *frame) {
     uint64_t id = (uint64_t)integer(frame, "action_id", (json_int_t)s->active);
     const char *type = str(frame, "type", "");
@@ -96,7 +109,7 @@ static json_t *finding_json(History *h, uint64_t index) {
     ScryFinding *f = &h->findings[i];
     json_t *value = json_pack("{s:I,s:s,s:i,s:s,s:I,s:I,s:I,s:o,s:f,s:f,s:s,s:s,s:s,s:s,s:s}",
         "id", (json_int_t)index + 1, "code", h->names[i], "code_num", (int)f->code,
-        "severity", scry_severity_name(f->severity), "action_id", (json_int_t)f->action_id,
+        "severity", scry_ipc_severity_name(f->severity), "action_id", (json_int_t)f->action_id,
         "start_seq", (json_int_t)f->start_seq, "end_seq", (json_int_t)f->end_seq,
         "region_pt", rect_json(f->region_pt), "measured_value", f->measured_value,
         "threshold_value", f->threshold_value, "target_id", f->target_id, "ivar_name", f->ivar_name,
@@ -184,54 +197,176 @@ void history_command(Action *a) {
              a->cmd, (unsigned long long)id, json_array_size(events), json_array_size(a->findings));
 }
 
-static void oracle_findings(Action *a, int rc, ScryFinding *output, size_t count) {
+static bool event_code(ScryDefectCode code) {
+    return code == SCRY_DEFECT_MAIN_THREAD_STALL || code == SCRY_DEFECT_DENIED_EFFECT ||
+           code == SCRY_DEFECT_MAIN_THREAD_VIOLATION || code == SCRY_DEFECT_AMBIGUOUS_LAYOUT ||
+           code == SCRY_DEFECT_VIEW_CHURN || code == SCRY_DEFECT_RESOURCE_LEAK;
+}
+
+static bool reported(Session *s, uint64_t action, const ScryFinding *f) {
+    History *h = s->history;
+    uint64_t start = h->finding_count > FINDING_CAP ? h->finding_count - FINDING_CAP : 0;
+    for (uint64_t n = start; n < h->finding_count; n++) {
+        const ScryFinding *g = &h->findings[n % FINDING_CAP];
+        if (g->action_id != action || g->code != f->code) continue;
+        if (event_code(f->code) || eq(g->target_id, f->target_id)) return true;
+    }
+    return false;
+}
+
+static void oracle_findings(Action *a, int rc, ScryFinding *output, size_t count, bool implicit) {
+    Session *s = a->s;
     if (rc || count > FINDING_CAP) reject(a, "ORACLE_ERROR", "Oracle analysis failed");
     else {
         for (size_t i = 0; i < count; i++) {
-            if (!output[i].action_id) output[i].action_id = a->id;
-            add_finding(a->s, &output[i], NULL);
+            ScryFinding *f = &output[i];
+            if (!f->action_id) f->action_id = a->id;
+            if (reported(s, f->action_id, f)) continue;
+            char key[SCRY_MAX_ID + 64];
+            snprintf(key, sizeof(key), "%s|%s", scry_defect_name(f->code), f->target_id);
+            if (implicit && GET(s->reported_static, key)) continue;
+            if (s->reported_static) PUT(s->reported_static, key, json_true());
+            add_finding(s, f, NULL);
         }
     }
     free(output);
 }
 
-void analyze_frame(Action *a, const ScryFrameView *frame) {
+void analyze_frame(Action *a, const ScryFrameView *frame, int64_t window, bool implicit) {
+    Session *s = a->s;
     const ScryOracleHooks *hooks = scry_oracle_get_hooks();
     ScryFinding *output = calloc(FINDING_CAP, sizeof(*output));
-    Tree *tree = &a->s->live;
-    size_t count = 0;
-    int rc = output && hooks->analyze_frame ?
-        hooks->analyze_frame(hooks->ctx, frame, tree->items, tree->count, output, FINDING_CAP, &count) : -1;
-    oracle_findings(a, rc, output, count);
+    ScryElementSnapshot *items = calloc(s->live.count + 1, sizeof(*items));
+    size_t n = 0, count = 0;
+    for (size_t i = 0; items && i < s->live.count; i++) {
+        const ScryElementSnapshot *e = &s->live.items[i];
+        if (frame && window && e->window_number && e->window_number != window) continue;
+        items[n++] = *e;
+    }
+    int rc = output && items && hooks->analyze_frame ?
+        hooks->analyze_frame(hooks->ctx, frame, items, n, output, FINDING_CAP, &count) : -1;
+    free(items);
+    oracle_findings(a, rc, output, count, implicit);
 }
 
-void analyze(Action *a, const Tree *before, const ScryElementSnapshot *target) {
+static ScryEvent synthetic(const char *kind, const char *target, const char *detail, uint64_t ns, uint64_t id) {
+    ScryEvent e = {.action_id = id, .monotonic_ns = ns};
+    COPY(e.kind, kind);
+    COPY(e.target_id, target ? target : "");
+    COPY(e.detail, detail ? detail : "");
+    return e;
+}
+
+void analyze(Action *a, const Tree *before, const ScryElementSnapshot *target,
+             const ScryFrameView *frames, size_t frame_count) {
     Session *s = a->s;
     History *h = s->history;
-    bool changed = false;
-    size_t n = 0, count = 0;
+    size_t n = 0, count = 0, extra = 4 + json_object_size(a->ambient);
+    bool interposed_accept = flag(s->hello, "posix_interpose") && session_has_event(s, "sandbox.redirect");
     pthread_mutex_lock(&h->lock);
     uint64_t start = h->event_count > EVENT_CAP ? h->event_count - EVENT_CAP : 0;
-    ScryEvent *events = calloc(h->event_count - start + 1, sizeof(*events));
+    ScryEvent *events = calloc(h->event_count - start + extra + 1, sizeof(*events));
+    if (events && target) {
+        events[n++] = synthetic("scry.target", target->ref, a->cmd, a->dispatched, a->id);
+        if (a->replied) events[n++] = synthetic("scry.prompt", "", "", a->replied + 100 * NS_PER_MS, a->id);
+        if (interposed_accept) events[n++] = synthetic("scry.interposed_accept", "", "", a->dispatched, a->id);
+        if (a->error || flag(a->data, "effect") || json_array_size(GET(a->data, "deltas")) ||
+            json_array_size(GET(a->data, "ivar_diffs")))
+            events[n++] = synthetic("scry.effect", target->ref, "probe reported an effect", a->dispatched, a->id);
+        const char *ref;
+        json_t *v;
+        json_object_foreach(a->ambient, ref, v) {
+            if (n < extra + 1) events[n++] = synthetic("scry.ambient", ref, "", a->dispatched, a->id);
+        }
+    }
     for (uint64_t k = start; events && k < h->event_count; k++) {
         ScryEvent *e = &h->events[k % EVENT_CAP];
-        if (e->action_id != a->id) continue;
-        events[n++] = *e;
-        if (!strncmp(e->kind, "state", 5) || !strncmp(e->kind, "ivar", 4) ||
-            !strncmp(e->kind, "value", 5) || eq(e->kind, "world.rpc")) changed = true;
+        if (e->action_id == a->id) events[n++] = *e;
     }
     pthread_mutex_unlock(&h->lock);
     const ScryOracleHooks *hooks = scry_oracle_get_hooks();
     ScryFinding *output = calloc(FINDING_CAP, sizeof(*output));
     int rc = events && output && hooks->analyze_action ?
-        hooks->analyze_action(hooks->ctx, a->id, events, n, NULL, 0, before->items, before->count,
+        hooks->analyze_action(hooks->ctx, a->id, events, n, frames, frame_count, before->items, before->count,
                               s->live.items, s->live.count, output, FINDING_CAP, &count) : -1;
     free(events);
-    oracle_findings(a, rc, output, count);
-    if (!a->error && target && target->enabled && (eq(a->cmd, "click") || eq(a->cmd, "press")) &&
-        !changed && !json_array_size(a->deltas) && !flag(a->data, "effect")) {
-        char summary[SCRY_MAX_TEXT];
-        snprintf(summary, sizeof(summary), "NO_EFFECT %s %s", target->ref, target->title);
-        defect(a, SCRY_DEFECT_NO_EFFECT, SCRY_SEVERITY_FAIL, target, summary);
+    oracle_findings(a, rc, output, count, false);
+}
+
+static bool async_command(const char *cmd) {
+    return !strncmp(cmd, "world.", 6) || !strncmp(cmd, "clock.", 6);
+}
+
+static bool input_command(const char *cmd) {
+    static const char *verbs[] = {"click", "down", "up", "press", "type", "drag", "scroll", "resize", "modal"};
+    for (size_t i = 0; i < COUNT(verbs); i++) if (eq(cmd, verbs[i])) return true;
+    return false;
+}
+
+static bool sequence(const char *text, size_t *prefix, long long *value) {
+    const char *digit = text;
+    while (*digit && (*digit < '0' || *digit > '9')) digit++;
+    if (!*digit || digit == text) return false;
+    *prefix = (size_t)(digit - text);
+    *value = strtoll(digit, NULL, 10);
+    return true;
+}
+
+static bool regressed(const char *old, const char *now) {
+    size_t a, b;
+    long long x, y;
+    return sequence(old, &a, &x) && sequence(now, &b, &y) && a == b && !strncmp(old, now, a) && y < x;
+}
+
+void track_values(Action *a, const Tree *tree) {
+    Session *s = a->s;
+    if (!s->values) return;
+    bool input = input_command(a->cmd) && a->phase == PHASE_SYNC;
+    for (size_t i = 0; i < tree->count; i++) {
+        const ScryElementSnapshot *e = &tree->items[i];
+        const char *text = e->value[0] ? e->value : e->is_text ? e->title : NULL;
+        if (!text || !*text) continue;
+        char key[SCRY_MAX_LOCATOR + 16];
+        if (e->semantic_locator[0]) snprintf(key, sizeof(key), "%s", e->semantic_locator);
+        else if (e->identifier[0]) snprintf(key, sizeof(key), "%s", e->identifier);
+        else snprintf(key, sizeof(key), "ref:%s", e->ref);
+        json_t *hist = GET(s->values, key);
+        if (!hist) {
+            hist = json_array();
+            PUT(s->values, key, hist);
+        }
+        size_t size = json_array_size(hist);
+        json_t *last = size ? json_array_get(hist, size - 1) : NULL;
+        if (last && eq(str(last, "v", ""), text)) continue;
+        if (last) {
+            const char *old = str(last, "v", "");
+            json_t *prior = size > 1 ? json_array_get(hist, size - 2) : NULL;
+            char summary[SCRY_MAX_TEXT];
+            bool stale = async_command(a->cmd) && regressed(old, text);
+            bool reverted = !input && !input_command(a->cmd) && prior && eq(str(prior, "v", ""), text) &&
+                            flag(last, "input") && (uint64_t)integer(last, "a", 0) != a->id;
+            if (stale || reverted) {
+                snprintf(summary, sizeof(summary), "STATE_REVERSAL %s: \"%s\" replaced by %s \"%s\"",
+                         e->identifier[0] ? e->identifier : e->ref, old,
+                         stale ? "older sequence" : "earlier value", text);
+                defect_named(a, SCRY_DEFECT_STATE_REVERSAL, SCRY_SEVERITY_FAIL, e, summary);
+            }
+        }
+        json_array_append_new(hist, json_pack("{s:s,s:I,s:b}", "v", text, "a", (json_int_t)a->id, "input", input));
+        while (json_array_size(hist) > 6) json_array_remove(hist, 0);
     }
+}
+
+void record_sample(Session *s, json_t *metrics, uint64_t action_id) {
+    if (!s->samples || !json_is_object(metrics) || !flag(metrics, "checked")) return;
+    json_t *sample = json_pack("{s:I,s:I}", "action_id", (json_int_t)action_id,
+                               "t_ns", (json_int_t)scry_monotonic_ns());
+    const char *keys[] = {"detached_views", "live_views", "live_layers", "view_churn", "main_thread_violations",
+                          "stalls_count", "max_stall_us", "denied_effects", "wakeups", "leak_owner_id"};
+    for (size_t i = 0; sample && i < COUNT(keys); i++) {
+        json_t *v = GET(metrics, keys[i]);
+        if (json_is_number(v) || json_is_string(v)) json_object_set(sample, keys[i], v);
+    }
+    json_array_append_new(s->samples, sample);
+    while (json_array_size(s->samples) > 256) json_array_remove(s->samples, 0);
 }

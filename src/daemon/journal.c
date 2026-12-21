@@ -1,4 +1,5 @@
 #include "daemon.h"
+#include "scry/core.h"
 
 #define CHECK_LIMIT (64u * 1024u * 1024u)
 
@@ -45,7 +46,7 @@ static json_t *outcome(bool ok, json_t *deltas, json_t *findings, json_int_t id)
         if (rank > level) level = rank;
         json_array_append(codes, GET(v, "code"));
     }
-    return json_pack("{s:b,s:s,s:o,s:o}", "ok", ok, "max_severity", scry_severity_name(level),
+    return json_pack("{s:b,s:s,s:o,s:o}", "ok", ok, "max_severity", scry_ipc_severity_name(level),
                      "deltas", changes, "finding_codes", codes);
 }
 
@@ -195,9 +196,9 @@ static void redo(Action *a) {
 
 static json_t *check_document(Session *s, const char *name, size_t count) {
     json_t *doc = json_pack("{s:s,s:i,s:s,s:s,s:O,s:[]}", "format", SCRY_CHECK_FORMAT_NAME, "v", SCRY_IPC_VERSION,
-        "name", name, "baseline_stage", scry_stage_name(s->baseline_stage), "initial_world", s->initial, "steps");
+        "name", name, "baseline_stage", scry_ipc_stage_name(s->baseline_stage), "initial_world", s->initial, "steps");
     PUT(doc, "host", json_string(scry_stage_host_name(s->baseline_stage)));
-    const char *fields[] = {"binary", "argv", "probe_dylib", "sandbox_mode", "world", "handshake_timeout_ms"};
+    const char *fields[] = {"binary", "argv", "env", "probe_dylib", "sandbox_mode", "world", "handshake_timeout_ms"};
     for (size_t i = 0; i < COUNT(fields); i++) {
         if (GET(s->options, fields[i])) json_object_set(doc, fields[i], GET(s->options, fields[i]));
     }
@@ -310,10 +311,10 @@ static json_t *trial(Action *a, json_t *doc) {
     if (!stage_name(stage) || (!eq(host, "local") && !eq(host, "vm"))) {
         reject(&run, "INVALID_STAGE", "Invalid replay stage or host");
     } else if (session_start(&run, options, initial)) {
-        if (!eq(stage, scry_stage_name(s->ledger.stage)) || !eq(host, scry_stage_host_name(s->ledger.stage))) {
+        if (!eq(stage, scry_ipc_stage_name(s->ledger.stage)) || !eq(host, scry_stage_host_name(s->ledger.stage))) {
             defect(&run, SCRY_DEFECT_STAGE_DIVERGENCE, SCRY_SEVERITY_FAIL, NULL, "Probe reported a different stage or host");
             reject(&run, "STAGE_UNAVAILABLE", "Requested %s/%s, probe reported %s/%s", stage, host,
-                   scry_stage_name(s->ledger.stage), scry_stage_host_name(s->ledger.stage));
+                   scry_ipc_stage_name(s->ledger.stage), scry_stage_host_name(s->ledger.stage));
         } else {
             replay(&run, GET(doc, "steps"), !eq(baseline, stage));
             probe_drain(s);
@@ -342,7 +343,35 @@ static json_t *trial(Action *a, json_t *doc) {
     if (eq(a->cmd, "film")) {
         char key[32];
         snprintf(key, sizeof(key), "%llu", (unsigned long long)s->last_action);
-        if (GET(s->films, key)) json_object_set(a->data, "frames", GET(s->films, key));
+        json_t *orig = GET(s->films, key);
+        if (orig) {
+            json_t *copied = json_array();
+            size_t fi;
+            json_t *entry;
+            bool ok = copied != NULL;
+            json_array_foreach(orig, fi, entry) {
+                json_t *clone = json_deep_copy(entry);
+                const char *src = str(clone, "path", "");
+                char dst[SCRY_MAX_PATH];
+                size_t len = 0;
+                uint8_t *bytes = (*src == '/' && evidence_path(a->s, dst, sizeof(dst), "replay-film", ".png"))
+                    ? read_artifact(src, 64u * 1024u * 1024u, &len) : NULL;
+                if (!clone || !bytes || !write_artifact(dst, bytes, len)) {
+                    free(bytes);
+                    json_decref(clone);
+                    ok = false;
+                    break;
+                }
+                free(bytes);
+                PUT(clone, "path", json_string(dst));
+                json_array_append_new(copied, clone);
+            }
+            if (ok) PUT(a->data, "frames", copied);
+            else {
+                json_decref(copied);
+                reject(&run, "FILM_COPY", "Cannot preserve replayed film frames");
+            }
+        }
     }
     PUT(row, "findings", run.findings);
     json_decref(run.data);
@@ -465,6 +494,72 @@ static bool vary(json_t *doc, const char *axis) {
     return false;
 }
 
+typedef struct {
+    Action *a;
+    json_t *doc;
+    const char *code;
+    size_t evaluations;
+} Shrink;
+
+static bool reproduces(json_t *row, const char *code) {
+    json_t *steps = GET(row, "steps");
+    json_t *last = json_array_get(steps, json_array_size(steps) - 1);
+    size_t j;
+    json_t *v;
+    json_array_foreach(GET(GET(last, "actual"), "finding_codes"), j, v) {
+        if (eq(json_string_value(v), code)) return true;
+    }
+    return false;
+}
+
+static json_t *subset(json_t *doc, const size_t *indices, size_t count) {
+    json_t *variant = json_deep_copy(doc), *steps = GET(doc, "steps"), *kept = json_array();
+    size_t total = json_array_size(steps);
+    for (size_t i = 0; i < count; i++) json_array_append(kept, json_array_get(steps, indices[i]));
+    json_array_append(kept, json_array_get(steps, total - 1));
+    size_t i;
+    json_t *step;
+    json_array_foreach(kept, i, step) json_object_del(step, "expect");
+    PUT(variant, "steps", kept);
+    return variant;
+}
+
+static ScryDdminOutcome shrink_trial(const size_t *indices, size_t count, void *ctx) {
+    Shrink *job = ctx;
+    if (job->evaluations >= 32 || stopping) return SCRY_DDMIN_UNRESOLVED;
+    job->evaluations++;
+    json_t *variant = subset(job->doc, indices, count);
+    size_t kept = json_array_size(job->a->findings);
+    json_t *row = trial(job->a, variant);
+    while (json_array_size(job->a->findings) > kept) json_array_remove(job->a->findings, kept);
+    json_decref(variant);
+    bool found = reproduces(row, job->code);
+    const char *error = str(GET(row, "error"), "code", "");
+    bool unresolved = !found && *error && !eq(error, "CHECK_MISMATCH");
+    json_decref(row);
+    return found ? SCRY_DDMIN_FAIL : unresolved ? SCRY_DDMIN_UNRESOLVED : SCRY_DDMIN_PASS;
+}
+
+static void shrink(Action *a, json_t *doc, const char *code) {
+    json_t *steps = GET(doc, "steps");
+    size_t total = json_array_size(steps);
+    if (total < 2 || flag(a->args, "no_shrink")) return;
+    size_t *indices = calloc(total, sizeof(size_t)), count = total - 1;
+    Shrink job = {.a = a, .doc = doc, .code = code};
+    ScryDdminStats stats;
+    if (indices && scry_ddmin_shrink(total - 1, shrink_trial, &job, indices, &count, &stats) &&
+        stats.initial_reproduced) {
+        json_t *minimal = subset(doc, indices, count);
+        PUT(a->data, "minimal_steps", json_incref(GET(minimal, "steps")));
+        json_decref(minimal);
+    }
+    PUT(a->data, "shrink", json_pack("{s:I,s:I,s:I,s:I,s:b,s:b}", "initial_steps", (json_int_t)total,
+        "minimal_steps", (json_int_t)(stats.initial_reproduced ? count + 1 : total),
+        "evaluations", (json_int_t)stats.predicate_evals, "unresolved", (json_int_t)stats.unresolved_evals,
+        "reproduced", stats.initial_reproduced, "one_minimal", stats.is_one_minimal));
+    free(indices);
+}
+
 static void reproduce(Action *a) {
     History *h = a->s->history;
     uint64_t id = (uint64_t)integer(a->args, "finding_id", 0);
@@ -493,15 +588,9 @@ static void reproduce(Action *a) {
             break;
         }
         json_t *row = trial(a, variant);
+        bool found = reproduces(row, code);
+        if (found && !reproduced) shrink(a, variant, code);
         json_decref(variant);
-        json_t *steps = GET(row, "steps");
-        json_t *last = json_array_get(steps, json_array_size(steps) - 1);
-        bool found = false;
-        size_t j;
-        json_t *v;
-        json_array_foreach(GET(GET(last, "actual"), "finding_codes"), j, v) {
-            if (eq(json_string_value(v), code)) found = true;
-        }
         if (found) reproduced++;
         PUT(row, "axis", json_string(axis));
         PUT(row, "reproduced", json_boolean(found));

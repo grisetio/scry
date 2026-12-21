@@ -300,7 +300,8 @@ static ScryClockTimer **scry_clock_earliest_link_locked(void)
     return best;
 }
 
-bool scry_clock_timer_pop_next(
+static bool scry_clock_pop_before(
+    uint64_t deadline,
     uint64_t *timer_id_out,
     uint64_t *fire_ns_out,
     ScryProbeTimerFn *fn_out,
@@ -309,7 +310,7 @@ bool scry_clock_timer_pop_next(
 {
     pthread_mutex_lock(&g_clock_lock);
     ScryClockTimer **link = scry_clock_earliest_link_locked();
-    if (link == NULL) {
+    if (link == NULL || (*link)->fire_ns > deadline) {
         pthread_mutex_unlock(&g_clock_lock);
         return false;
     }
@@ -348,6 +349,16 @@ bool scry_clock_timer_pop_next(
         *ctx_out = ctx;
     }
     return true;
+}
+
+bool scry_clock_timer_pop_next(uint64_t *id, uint64_t *fire_ns, ScryProbeTimerFn *fn, void **ctx)
+{
+    return scry_clock_pop_before(UINT64_MAX, id, fire_ns, fn, ctx);
+}
+
+bool scry_clock_timer_pop_due(uint64_t deadline, uint64_t *id, ScryProbeTimerFn *fn, void **ctx)
+{
+    return scry_clock_pop_before(deadline, id, NULL, fn, ctx);
 }
 
 size_t scry_clock_timer_count(void)

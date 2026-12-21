@@ -86,17 +86,29 @@ static bool near_miss(const ScryDesignLintConfig *cfg, double diff) {
     return diff > 0 && diff >= cfg->alignment_near_miss_min_pt && diff <= cfg->alignment_near_miss_max_pt;
 }
 
+static bool aligned_elsewhere(const ScryDesignLintConfig *cfg, double lead, double center, double trail) {
+    return (center <= 1.0 && center < lead) ||
+           (trail < cfg->alignment_near_miss_min_pt && trail < lead);
+}
+
 static void check_pair(Lint *lint, const ScryUiNode *a, const ScryUiNode *b) {
     const ScryDesignLintConfig *cfg = lint->cfg;
     ScryRect p = a->frame_pt, q = b->frame_pt;
     double width = fmin(p.x + p.w, q.x + q.w) - fmax(p.x, q.x);
     double height = fmin(p.y + p.h, q.y + q.h) - fmax(p.y, q.y);
     if (width > 0 && height > 0 && width * height >= cfg->min_overlap_area_pt2) {
+        const ScryUiNode *above = a > b ? a : b, *below = a > b ? b : a;
         ++lint->summary->overlap_count;
-        issue(lint, SCRY_DEFECT_SIBLING_OVERLAP, SCRY_SEVERITY_FAIL, a, b,
+        issue(lint, SCRY_DEFECT_SIBLING_OVERLAP, SCRY_SEVERITY_FAIL, above, below,
               "Sibling overlap in pt^2", width * height, cfg->min_overlap_area_pt2);
     }
     double dx = fabs(p.x - q.x), dy = fabs(p.y - q.y);
+    if (near_miss(cfg, dx) &&
+        aligned_elsewhere(cfg, dx, fabs((p.x + p.w / 2) - (q.x + q.w / 2)), fabs((p.x + p.w) - (q.x + q.w))))
+        dx = 0;
+    if (near_miss(cfg, dy) &&
+        aligned_elsewhere(cfg, dy, fabs((p.y + p.h / 2) - (q.y + q.h / 2)), fabs((p.y + p.h) - (q.y + q.h))))
+        dy = 0;
     if (near_miss(cfg, dx) || near_miss(cfg, dy)) {
         ++lint->summary->alignment_near_miss_count;
         issue(lint, SCRY_DEFECT_ALIGNMENT_DRIFT, SCRY_SEVERITY_WARN, a, b,
@@ -129,6 +141,10 @@ static int by_parent_and_start(const void *lhs, const void *rhs) {
     return (a->node > b->node) - (a->node < b->node);
 }
 
+static bool hairline(const ScryUiNode *node) {
+    return node->frame_pt.h <= 2.0 || node->frame_pt.w <= 2.0;
+}
+
 static void check_siblings(Lint *lint, AxisEntry *entries, size_t count, bool vertical) {
     for (size_t i = 0; i < count; ++i) {
         ScryRect r = entries[i].node->frame_pt;
@@ -151,7 +167,9 @@ static void check_siblings(Lint *lint, AxisEntry *entries, size_t count, bool ve
             }
         }
         for (size_t i = first; i < group_end; ++i) {
+            if (hairline(entries[i].node)) continue;
             for (size_t j = i + 1; j < group_end; ++j) {
+                if (hairline(entries[j].node)) continue;
                 double overlap = fmin(entries[i].perp_end, entries[j].perp_end) -
                                  fmax(entries[i].perp_start, entries[j].perp_start);
                 if (overlap <= 0) continue;

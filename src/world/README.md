@@ -63,7 +63,10 @@ A `target` matches a request when any of these is true:
 
 ### Holds
 
-- A hold captures only future requests.
+- A hold captures only future requests, and only one of them. The first matching request parks and
+  marks the hold as captured; later matches proceed normally, so an app's concurrent or periodic
+  traffic cannot pile up behind a barrier meant for one in-flight reply. Release still frees the
+  captured connection. Imported (frozen) holds start uncaptured.
 - Repeating the same id with the same target is a no-op, so retries are safe. Reusing an id with a
   different target fails with `EEXIST`. The id `*` is reserved.
 - `release <id>` removes the barrier and reports how many connections it let go. `release *` frees
@@ -88,8 +91,18 @@ Unix JSON-line RPC requests are resolved in this order:
 4. A non-root ground-truth path equal to the method.
 5. Otherwise `-32601`.
 
-Replies echo `id`, and also `jsonrpc` when the request had it. When the request carried `v`, the
-reply adds `v`/`ok`/`error`/`result`.
+Replies echo `id`, and also `jsonrpc` when the request had it. A success carries `result` and no
+`error` member; a failure carries `error` and no `result` member, as JSON-RPC 2.0 requires. Clients
+that test `error != null` or the presence of `result` therefore agree. When the request carried `v`,
+the reply also adds `v` and `ok`.
+
+### Logical Unix paths under the target home
+
+A `[unix]` logical key that starts with `~/` or `$HOME/` names a path inside the target's private home,
+because the target resolves `~` against `CFFIXED_USER_HOME`. `scry_world_set_home()` records that home
+(the daemon calls it before loading the config), and `SCRY_WORLD_MAP` publishes the expanded absolute
+key so the probe's `connect()` redirect matches the path the app really uses. The endpoint keeps its
+unexpanded logical name for rules, holds and `show`.
 
 HTTP requests are resolved in this order:
 

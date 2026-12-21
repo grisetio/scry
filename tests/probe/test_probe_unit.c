@@ -331,6 +331,16 @@ static void test_clock_timers(void)
     CHECK_U64(tid, late);
     CHECK_U64(fire, 2170);
     CHECK_U64(scry_clock_virtual_ns(), 5000);
+    uint64_t due = scry_clock_timer_add(10, 10, true, count_fn, &hits);
+    CHECK(!scry_clock_timer_pop_due(5000, &tid, &fn, &ctx));
+    CHECK_U64(scry_clock_virtual_ns(), 5000);
+    CHECK_I64(scry_clock_step_ns(20), 0);
+    CHECK(scry_clock_timer_pop_due(5020, &tid, &fn, &ctx));
+    CHECK_U64(tid, due);
+    CHECK(scry_clock_timer_pop_due(5020, &tid, &fn, &ctx));
+    CHECK(!scry_clock_timer_pop_due(5020, &tid, &fn, &ctx));
+    CHECK_U64(scry_clock_virtual_ns(), 5020);
+    CHECK(scry_clock_timer_cancel(due));
 
     scry_clock_resume();
     uint64_t before = scry_clock_virtual_ns();
@@ -400,6 +410,31 @@ static void test_sandbox_world_map(void)
     scry_sandbox_policy_destroy(&p);
     long_path[103] = 'p';
     CHECK_I64(scry_sandbox_policy_init(&p, SCRY_SANDBOX_DENY, 0, long_path, NULL, NULL), -ENAMETOOLONG);
+}
+
+static void test_sandbox_json_map(void)
+{
+    ScrySandboxPolicy p;
+    const char *map = " \n{\"/tmp//a,;=x\":\"/tmp/b\",\"web\":\"http://127.0.0.1:49152/base\","
+                      "\"local\":\"http://[::1]:65535\"} ";
+    CHECK_I64(scry_sandbox_policy_init(&p, SCRY_SANDBOX_DENY, 0, NULL, NULL, map), 0);
+    ScryPolicyDecision d = scry_sandbox_eval_unix_connect(&p, "/private/tmp/a,;=x");
+    CHECK_I64(d.action, SCRY_POLICY_REDIRECT);
+    CHECK_STR(d.redirect_path, "/tmp/b");
+    CHECK_I64(scry_sandbox_eval_inet_connect(&p, "127.0.0.1:49152").action, SCRY_POLICY_ALLOW);
+    CHECK_I64(scry_sandbox_eval_inet_connect(&p, "[::1]:65535").action, SCRY_POLICY_ALLOW);
+    CHECK_I64(scry_sandbox_eval_inet_connect(&p, "[::1]:49152").action, SCRY_POLICY_ALLOW);
+    CHECK_I64(scry_sandbox_eval_inet_connect(&p, "127.0.0.1:49153").action, SCRY_POLICY_DENY);
+    CHECK_I64(scry_sandbox_eval_inet_connect(&p, "192.0.2.1:49152").action, SCRY_POLICY_DENY);
+    CHECK_I64(scry_sandbox_eval_inet_connect(&p, "[::2]:65535").action, SCRY_POLICY_DENY);
+    scry_sandbox_policy_destroy(&p);
+    const char *invalid[] = {"{", "{\"/a\":1}", "{\"/a\":\"/b\",\"/a\":\"/c\"}",
+        "{\"a\":\"http://127.0.0.1:0\"}", "{\"a\":\"http://127.0.0.1:65536\"}",
+        "{\"a\":\"http://[::1]:88@example.org\"}", "{\"/a\":\"relative\"}"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        CHECK_I64(scry_sandbox_policy_init(&p, SCRY_SANDBOX_DENY, 0, NULL, NULL, invalid[i]), -EINVAL);
+        scry_sandbox_policy_destroy(&p);
+    }
 }
 
 static void test_sandbox_unix(void)
@@ -716,12 +751,8 @@ static void test_ring_events(void)
     json_t *one = scry_ring_events_json_range(seq, seq, 0);
     CHECK_U64(json_array_size(one), 1);
     json_t *ev = json_array_get(one, 0);
-    CHECK_I64(json_int(ev, "v"), 1);
-    CHECK_STR(json_str(ev, "type"), "event");
     CHECK_I64(json_int(ev, "seq"), 7);
-    CHECK_I64(json_int(ev, "action_id"), 9);
     CHECK_I64(json_int(ev, "parent_seq"), 6);
-    CHECK_I64(json_int(ev, "generation"), 2);
     CHECK(json_int(ev, "monotonic_ns") > 0);
     CHECK(json_is_integer(json_object_get(ev, "virtual_ns")));
     CHECK_STR(json_str(ev, "kind"), "click");
@@ -735,7 +766,7 @@ static void test_ring_events(void)
         CHECK_U64(len, strlen(line));
         CHECK(line[len - 1] == '\n');
         CHECK(memchr(line, '\n', len - 1) == NULL);
-        CHECK(strstr(line, "{\"v\":1,\"type\":\"event\",\"seq\":7,") == line);
+        CHECK(strstr(line, "{\"seq\":7,") == line);
         json_t *back = json_loads(line, 0, NULL);
         CHECK(back != NULL && json_equal(back, ev));
         json_decref(back);
@@ -793,13 +824,8 @@ static void test_ring_findings(void)
     json_t *by_range = scry_ring_findings_json_range(5, 5, 0);
     CHECK_U64(json_array_size(by_range), 1);
     json_t *fj = json_array_get(by_range, 0);
-    CHECK_I64(json_int(fj, "v"), 1);
-    CHECK_STR(json_str(fj, "type"), "finding");
-    CHECK_I64(json_int(fj, "code"), SCRY_DEFECT_LOW_CONTRAST);
-    CHECK_STR(json_str(fj, "code_name"), "LOW_CONTRAST");
-    CHECK_I64(json_int(fj, "severity"), SCRY_SEVERITY_FAIL);
-    CHECK_STR(json_str(fj, "severity_name"), "fail");
-    CHECK_I64(json_int(fj, "action_id"), 2);
+    CHECK_STR(json_str(fj, "code"), "LOW_CONTRAST");
+    CHECK_STR(json_str(fj, "severity"), "fail");
     CHECK_I64(json_int(fj, "start_seq"), 4);
     CHECK_I64(json_int(fj, "end_seq"), 6);
     json_t *region = json_object_get(fj, "region_pt");
@@ -818,7 +844,7 @@ static void test_ring_findings(void)
     CHECK(nan_j != NULL);
     CHECK(json_is_null(json_object_get(nan_j, "measured_value")));
     CHECK(json_is_null(json_object_get(json_object_get(nan_j, "region_pt"), "w")));
-    CHECK_STR(json_str(nan_j, "code_name"), "DENIED_EFFECT");
+    CHECK_STR(json_str(nan_j, "code"), "DENIED_EFFECT");
     char *nan_line = scry_ipc_encode_line(nan_j, NULL);
     CHECK(nan_line != NULL);
     free(nan_line);
@@ -891,28 +917,28 @@ static void test_ipc_encode_responses(void)
 {
     json_t *res = json_pack("{s:i}", "n", 5);
     size_t len = 0;
-    char *ok = scry_ipc_encode_response_ok(12, res, &len);
+    char *ok = scry_ipc_encode_reply(12, 42, NULL, NULL, res, &len);
     CHECK(ok != NULL);
-    CHECK_STR(ok, "{\"v\":1,\"id\":12,\"ok\":true,\"result\":{\"n\":5}}\n");
+    CHECK_STR(ok, "{\"v\":1,\"type\":\"reply\",\"id\":12,\"action_id\":42,\"ok\":true,\"error\":null,\"data\":{\"n\":5}}\n");
     CHECK_U64(len, strlen(ok));
     CHECK_U64(res->refcount, 1);
-    json_decref(res);
     free(ok);
-    ok = scry_ipc_encode_response_ok(-3, NULL, &len);
-    CHECK_STR(ok, "{\"v\":1,\"id\":-3,\"ok\":true,\"result\":{}}\n");
+    ok = scry_ipc_encode_reply(-3, 0, NULL, NULL, NULL, &len);
+    CHECK_STR(ok, "{\"v\":1,\"type\":\"reply\",\"id\":-3,\"action_id\":0,\"ok\":true,\"error\":null,\"data\":{}}\n");
     free(ok);
-    char *err = scry_ipc_encode_response_err(4, "bad \"thing\"\n", &len);
-    CHECK_STR(err, "{\"v\":1,\"id\":4,\"ok\":false,\"error\":\"bad \\\"thing\\\"\\n\"}\n");
+    char *err = scry_ipc_encode_reply(4, 34, "NO_TARGET", "bad \"thing\"\n", res, &len);
+    CHECK_STR(err, "{\"v\":1,\"type\":\"reply\",\"id\":4,\"action_id\":34,\"ok\":false,\"error\":{\"code\":\"NO_TARGET\",\"message\":\"bad \\\"thing\\\"\\n\"},\"data\":{\"n\":5}}\n");
     CHECK_U64(len, strlen(err));
+    json_decref(res);
     free(err);
-    err = scry_ipc_encode_response_err(0, NULL, &len);
-    CHECK_STR(err, "{\"v\":1,\"id\":0,\"ok\":false,\"error\":\"error\"}\n");
+    err = scry_ipc_encode_reply(0, 0, "PROBE_ERROR", NULL, NULL, &len);
+    CHECK_STR(err, "{\"v\":1,\"type\":\"reply\",\"id\":0,\"action_id\":0,\"ok\":false,\"error\":{\"code\":\"PROBE_ERROR\",\"message\":\"error\"},\"data\":{}}\n");
     free(err);
 }
 
 static int parse(const char *s, int64_t *id, char *op, size_t op_cap, json_t **params, char *err, size_t err_cap)
 {
-    return scry_ipc_parse_request(s, strlen(s), id, op, op_cap, params, err, err_cap);
+    return scry_ipc_parse_request(s, strlen(s), id, NULL, op, op_cap, params, err, err_cap);
 }
 
 static void test_ipc_parse_request(void)
@@ -921,6 +947,13 @@ static void test_ipc_parse_request(void)
     char op[64];
     json_t *params = NULL;
     char err[SCRY_MAX_TEXT];
+
+    uint64_t action_id = 0;
+    const char *request = "{\"v\":1,\"id\":1,\"action_id\":9223372036854775807,\"op\":\"see\"}";
+    CHECK_I64(scry_ipc_parse_request(request, strlen(request), &id, &action_id, op, sizeof(op), NULL, err, sizeof(err)), 0);
+    CHECK_U64(action_id, INT64_MAX);
+    CHECK_I64(parse("{\"v\":1,\"id\":1,\"action_id\":-1,\"op\":\"see\"}", &id, op, sizeof(op), &params, err, sizeof(err)), -EINVAL);
+    CHECK_I64(parse("{\"v\":1,\"id\":1,\"action_id\":\"1\",\"op\":\"see\"}", &id, op, sizeof(op), &params, err, sizeof(err)), -EINVAL);
 
     CHECK_I64(parse("{\"v\":1,\"id\":42,\"op\":\"click\",\"params\":{\"ref\":\"@e1\"}}\n", &id, op, sizeof(op), &params, err, sizeof(err)), 0);
     CHECK_I64(id, 42);
@@ -968,16 +1001,16 @@ static void test_ipc_parse_request(void)
     CHECK_I64(parse("{\"v\":1,\"id\":16,\"op\":\"abcdefgh\"}", &id, op, 4, &params, err, sizeof(err)), -ENAMETOOLONG);
     CHECK_I64(parse("{\"v\":1,\"id\":17,\"op\":\"a\\u0000b\"}", &id, op, sizeof(op), &params, err, sizeof(err)), -EINVAL);
     CHECK_I64(parse("{\"v\":1,\"id\":18,\"op\":\"x\"} trailing", &id, op, sizeof(op), &params, err, sizeof(err)), -EINVAL);
-    CHECK_I64(scry_ipc_parse_request(NULL, 0, &id, op, sizeof(op), &params, err, sizeof(err)), -EINVAL);
+    CHECK_I64(scry_ipc_parse_request(NULL, 0, &id, NULL, op, sizeof(op), &params, err, sizeof(err)), -EINVAL);
 
     size_t big_len = (size_t)SCRY_PROBE_MAX_FRAME_BYTES + 1;
     char *big = malloc(big_len);
     if (CHECK(big != NULL)) {
         memset(big, ' ', big_len);
         memcpy(big, "{\"v\":1,\"id\":1,\"op\":\"x\"}", 23);
-        CHECK_I64(scry_ipc_parse_request(big, big_len, &id, op, sizeof(op), &params, err, sizeof(err)), -E2BIG);
+        CHECK_I64(scry_ipc_parse_request(big, big_len, &id, NULL, op, sizeof(op), &params, err, sizeof(err)), -E2BIG);
         CHECK(strstr(err, "exceeds") != NULL);
-        CHECK_I64(scry_ipc_parse_request(big, big_len - 1, &id, op, sizeof(op), &params, err, sizeof(err)), 0);
+        CHECK_I64(scry_ipc_parse_request(big, big_len - 1, &id, NULL, op, sizeof(op), &params, err, sizeof(err)), 0);
         CHECK_STR(op, "x");
         json_decref(params);
         free(big);
@@ -1022,8 +1055,8 @@ static void capture_emit(const char *line, size_t len, void *ctx)
         }
     }
     json_t *obj = json_loadb(line, len, 0, NULL);
-    if (json_is_integer(json_object_get(obj, "seq"))) {
-        int64_t seq = (int64_t)json_integer_value(json_object_get(obj, "seq"));
+    if (json_is_integer(json_object_get(json_object_get(obj, "event"), "seq"))) {
+        int64_t seq = (int64_t)json_integer_value(json_object_get(json_object_get(obj, "event"), "seq"));
         if (seq <= cap->last_seq) {
             cap->order_ok = false;
         }
@@ -1068,6 +1101,7 @@ static void test_ring_emitter(void)
     pthread_mutex_init(&cap.lock, NULL);
     cap.order_ok = true;
     scry_ring_set_emitter(capture_emit, &cap);
+    CHECK_U64(scry_ring_bump_generation(), 2);
     uint64_t seq = scry_ring_push_event(1, 0, "k", "t", "d", "s");
     ScryFinding f = make_finding(SCRY_DEFECT_FOCUS_LOSS, 1, seq, seq);
     CHECK_I64(scry_ring_push_finding(&f), 0);
@@ -1077,11 +1111,19 @@ static void test_ring_emitter(void)
         CHECK(l0 > 0 && cap.lines[0][l0 - 1] == '\n');
         json_t *e = json_loads(cap.lines[0], 0, NULL);
         CHECK_STR(json_str(e, "type"), "event");
-        CHECK_I64(json_int(e, "seq"), (json_int_t)seq);
+        CHECK_I64(json_int(e, "v"), 1);
+        CHECK_I64(json_int(e, "generation"), 2);
+        CHECK_I64(json_int(e, "action_id"), 1);
+        CHECK_I64(json_int(json_object_get(e, "event"), "seq"), (json_int_t)seq);
+        CHECK(json_object_get(e, "seq") == NULL);
         json_decref(e);
         json_t *fj = json_loads(cap.lines[1], 0, NULL);
         CHECK_STR(json_str(fj, "type"), "finding");
-        CHECK_STR(json_str(fj, "code_name"), "FOCUS_LOSS");
+        CHECK_I64(json_int(fj, "v"), 1);
+        CHECK_I64(json_int(fj, "generation"), 2);
+        CHECK_I64(json_int(fj, "action_id"), 1);
+        CHECK_STR(json_str(json_object_get(fj, "finding"), "code"), "FOCUS_LOSS");
+        CHECK_STR(json_str(json_object_get(fj, "finding"), "severity"), "fail");
         json_decref(fj);
     }
 
@@ -1104,6 +1146,7 @@ static void test_ring_emitter(void)
     }
     CHECK_U64(cap.count, 2000);
     CHECK(cap.order_ok);
+    CHECK_U64(cap.last_seq, scry_ring_current_seq());
     CHECK_U64(scry_ring_dropped_events(), scry_ring_total_events() - 64);
 
     scry_ring_set_emitter(NULL, NULL);
@@ -1207,7 +1250,7 @@ typedef struct {
     char last_op[64];
 } ReqRecord;
 
-static void on_request(int64_t req_id, const char *op, json_t *params, void *ctx)
+static void on_request(int64_t req_id, uint64_t action_id, const char *op, json_t *params, void *ctx)
 {
     ReqRecord *rec = ctx;
     pthread_mutex_lock(&rec->lock);
@@ -1216,11 +1259,11 @@ static void on_request(int64_t req_id, const char *op, json_t *params, void *ctx
     snprintf(rec->last_op, sizeof(rec->last_op), "%s", op);
     pthread_mutex_unlock(&rec->lock);
     if (strcmp(op, "ping") == 0) {
-        scry_ipc_send_ok(req_id, json_pack("{s:s,s:O}", "pong", "yes", "echo", params));
+        scry_ipc_send_ok(req_id, action_id, json_pack("{s:s,s:O}", "pong", "yes", "echo", params));
     } else if (strcmp(op, "count") == 0) {
-        scry_ipc_send_ok(req_id, json_pack("{s:I}", "n", (json_int_t)json_object_size(params)));
+        scry_ipc_send_ok(req_id, action_id, json_pack("{s:I}", "n", (json_int_t)json_object_size(params)));
     } else {
-        scry_ipc_send_error(req_id, "unknown op");
+        scry_ipc_send_error(req_id, action_id, "unknown op");
     }
     json_decref(params);
 }
@@ -1269,8 +1312,8 @@ static void test_ipc_live(void)
     scry_ipc_stop();
     CHECK(!scry_ipc_is_connected());
     CHECK_I64(scry_ipc_send_line("x\n", 2), -ENOTCONN);
-    CHECK_I64(scry_ipc_send_error(1, "x"), -ENOTCONN);
-    CHECK_I64(scry_ipc_send_ok(1, json_object()), -ENOTCONN);
+    CHECK_I64(scry_ipc_send_error(1, 0, "x"), -ENOTCONN);
+    CHECK_I64(scry_ipc_send_ok(1, 0, json_object()), -ENOTCONN);
 
     char long_path[128];
     memset(long_path, 'a', sizeof(long_path));
@@ -1314,17 +1357,21 @@ static void test_ipc_live(void)
         CHECK(hello != NULL);
         CHECK_I64(json_int(hello, "v"), 1);
         CHECK_STR(json_str(hello, "type"), "hello");
+        CHECK_STR(json_str(hello, "protocol"), "scry-probe");
         CHECK_STR(json_str(hello, "auth_token"), "tok123");
         CHECK_I64(json_int(hello, "pid"), 123);
         CHECK_STR(json_str(hello, "bundle_id"), "com.example.app");
         json_decref(hello);
 
-        CHECK(write_str(r->fd, "{\"v\":1,\"id\":7,\"op\":\"ping\",\"params\":{\"x\":1}}\n"));
+        CHECK(write_str(r->fd, "{\"v\":1,\"id\":7,\"action_id\":4294967300,\"op\":\"ping\",\"params\":{\"x\":1}}\n"));
         json_t *resp = read_json(r, 3000);
         CHECK(resp != NULL);
         CHECK_I64(json_int(resp, "id"), 7);
+        CHECK_STR(json_str(resp, "type"), "reply");
+        CHECK_I64(json_int(resp, "action_id"), 4294967300);
+        CHECK(json_is_null(json_object_get(resp, "error")));
         CHECK(json_is_true(json_object_get(resp, "ok")));
-        json_t *result = json_object_get(resp, "result");
+        json_t *result = json_object_get(resp, "data");
         CHECK_STR(json_str(result, "pong"), "yes");
         CHECK_I64(json_int(json_object_get(result, "echo"), "x"), 1);
         json_decref(resp);
@@ -1338,7 +1385,7 @@ static void test_ipc_live(void)
         resp = read_json(r, 3000);
         CHECK_I64(json_int(resp, "id"), 0);
         CHECK(json_is_false(json_object_get(resp, "ok")));
-        CHECK(strstr(json_str(resp, "error") != NULL ? json_str(resp, "error") : "", "invalid json") != NULL);
+        CHECK(strstr(json_str(json_object_get(resp, "error"), "message") != NULL ? json_str(json_object_get(resp, "error"), "message") : "", "invalid json") != NULL);
         json_decref(resp);
 
         CHECK(write_str(r->fd, "{\"v\":2,\"id\":9,\"op\":\"ping\"}\n\n\r\n{\"v\":1,\"id\":10,\"op\":\"count\"}\n{\"v\":1,\"id\":11,\"op\":\"nope\"}\n"));
@@ -1349,11 +1396,13 @@ static void test_ipc_live(void)
         resp = read_json(r, 3000);
         CHECK_I64(json_int(resp, "id"), 10);
         CHECK(json_is_true(json_object_get(resp, "ok")));
-        CHECK_I64(json_int(json_object_get(resp, "result"), "n"), 0);
+        CHECK_I64(json_int(json_object_get(resp, "data"), "n"), 0);
         json_decref(resp);
         resp = read_json(r, 3000);
         CHECK_I64(json_int(resp, "id"), 11);
-        CHECK_STR(json_str(resp, "error"), "unknown op");
+        CHECK_I64(json_int(resp, "action_id"), 0);
+        CHECK_STR(json_str(json_object_get(resp, "error"), "code"), "PROBE_ERROR");
+        CHECK_STR(json_str(json_object_get(resp, "error"), "message"), "unknown op");
         json_decref(resp);
 
         const char *split = "{\"v\":1,\"id\":12,\"op\":\"ping\",\"params\":{\"y\":2}}\n";
@@ -1362,14 +1411,14 @@ static void test_ipc_live(void)
         CHECK(write_str(r->fd, split + 10));
         resp = read_json(r, 3000);
         CHECK_I64(json_int(resp, "id"), 12);
-        CHECK_I64(json_int(json_object_get(json_object_get(resp, "result"), "echo"), "y"), 2);
+        CHECK_I64(json_int(json_object_get(json_object_get(resp, "data"), "echo"), "y"), 2);
         json_decref(resp);
 
-        const char *async_line = "{\"v\":1,\"type\":\"event\",\"seq\":99}";
+        const char *async_line = "{\"v\":1,\"type\":\"event\",\"action_id\":0,\"generation\":1,\"event\":{\"seq\":99}}";
         CHECK_I64(scry_ipc_send_line(async_line, strlen(async_line)), 0);
         resp = read_json(r, 3000);
         CHECK_STR(json_str(resp, "type"), "event");
-        CHECK_I64(json_int(resp, "seq"), 99);
+        CHECK_I64(json_int(json_object_get(resp, "event"), "seq"), 99);
         json_decref(resp);
 
         scry_ring_init(16, 4);
@@ -1377,8 +1426,8 @@ static void test_ipc_live(void)
         uint64_t seq = scry_ring_push_event(3, 0, "ca.commit", "@e2", "streamed", "probe.c:1");
         resp = read_json(r, 3000);
         CHECK_STR(json_str(resp, "type"), "event");
-        CHECK_I64(json_int(resp, "seq"), (json_int_t)seq);
-        CHECK_STR(json_str(resp, "kind"), "ca.commit");
+        CHECK_I64(json_int(json_object_get(resp, "event"), "seq"), (json_int_t)seq);
+        CHECK_STR(json_str(json_object_get(resp, "event"), "kind"), "ca.commit");
         json_decref(resp);
         scry_ring_set_emitter(NULL, NULL);
         scry_ring_destroy();
@@ -1402,7 +1451,7 @@ static void test_ipc_live(void)
         }
         CHECK(nobufs > 0);
         CHECK_U64(scry_ipc_dropped_frames(), dropped_before + (uint64_t)nobufs);
-        CHECK_I64(scry_ipc_send_error(77, "response still queued past soft cap"), 0);
+        CHECK_I64(scry_ipc_send_error(77, 0, "response still queued past soft cap"), 0);
         CHECK_I64(scry_ipc_send_response_line("{\"v\":1,\"id\":78,\"ok\":false}\n", 27), 0);
         CHECK(scry_ipc_is_connected());
 
@@ -1425,6 +1474,7 @@ static void test_ipc_live(void)
     if (CHECK(r->fd >= 0)) {
         json_t *hello = read_json(r, 3000);
         CHECK_STR(json_str(hello, "type"), "hello");
+        CHECK_STR(json_str(hello, "protocol"), "scry-probe");
         CHECK(json_object_get(hello, "auth_token") == NULL);
         json_decref(hello);
         CHECK(write_str(r->fd, "{\"v\":1,\"id\":5,\"op\":\"ping\"}\n"));
@@ -1446,6 +1496,7 @@ static void test_ipc_live(void)
     if (CHECK(r->fd >= 0)) {
         json_t *hello = read_json(r, 3000);
         CHECK_STR(json_str(hello, "type"), "hello");
+        CHECK_STR(json_str(hello, "protocol"), "scry-probe");
         json_decref(hello);
         size_t big_len = (size_t)SCRY_PROBE_MAX_FRAME_BYTES + 1;
         char *big = malloc(big_len);
@@ -1458,7 +1509,7 @@ static void test_ipc_live(void)
         CHECK(resp != NULL);
         CHECK_I64(json_int(resp, "id"), 0);
         CHECK(json_is_false(json_object_get(resp, "ok")));
-        CHECK(strstr(json_str(resp, "error") != NULL ? json_str(resp, "error") : "", "exceeds") != NULL);
+        CHECK(strstr(json_str(json_object_get(resp, "error"), "message") != NULL ? json_str(json_object_get(resp, "error"), "message") : "", "exceeds") != NULL);
         json_decref(resp);
         char tmp[64];
         CHECK_I64(read_line(r, tmp, sizeof(tmp), 3000), -2);
@@ -1537,10 +1588,11 @@ static void test_ipc_abrupt_close(void)
             CHECK(write_str(r->fd, "{\"v\":1,\"id\":3,\"op\":\"x\"}\n"));
             json_t *hello = read_json(r, 3000);
             CHECK_STR(json_str(hello, "type"), "hello");
+        CHECK_STR(json_str(hello, "protocol"), "scry-probe");
             json_decref(hello);
             json_t *resp = read_json(r, 3000);
             CHECK_I64(json_int(resp, "id"), 3);
-            CHECK_STR(json_str(resp, "error"), "probe has no request handler");
+            CHECK_STR(json_str(json_object_get(resp, "error"), "message"), "probe has no request handler");
             json_decref(resp);
         }
         for (int i = 0; i < 16; i++) {
@@ -1582,6 +1634,7 @@ int main(int argc, char **argv)
         {"clock_virtual", test_clock_virtual},
         {"clock_timers", test_clock_timers},
         {"sandbox_world_map", test_sandbox_world_map},
+        {"sandbox_json_map", test_sandbox_json_map},
         {"sandbox_unix", test_sandbox_unix},
         {"sandbox_inet_effect", test_sandbox_inet_effect},
         {"sandbox_global", test_sandbox_global},

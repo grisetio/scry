@@ -88,6 +88,13 @@ int scry_cli_find_artifact(
             int w = snprintf(out_path, out_size, "%s", cand);
             return (w < 0 || (size_t)w >= out_size) ? -1 : 0;
         }
+        if (!require_executable) {
+            n = snprintf(cand, sizeof(cand), "%s/../lib/%s", self_dir, name);
+            if (n > 0 && (size_t)n < sizeof(cand) && file_ok(cand, false)) {
+                int w = snprintf(out_path, out_size, "%s", cand);
+                return (w < 0 || (size_t)w >= out_size) ? -1 : 0;
+            }
+        }
     }
 
     if (check_build_dir) {

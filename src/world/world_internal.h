@@ -83,6 +83,7 @@ typedef struct WorldConn {
 typedef struct {
     char id[SCRY_MAX_ID];
     char target[SCRY_MAX_TEXT];
+    bool captured;
 } WorldHold;
 
 typedef struct WorldEvent {
@@ -103,6 +104,7 @@ struct ScryWorld {
     int wake_w;
     char socket_dir[PATH_MAX];
     char state_dir[PATH_MAX];
+    char home[PATH_MAX];
     ScryWorldEventFn cb;
     void *cb_ctx;
     WorldEndpoint **eps;

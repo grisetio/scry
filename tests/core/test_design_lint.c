@@ -109,6 +109,41 @@ static void misaligned_rails_and_spacing(ScryTestCtx *ctx) {
     SCRY_CHECK(ctx, !n && !s.spacing_rhythm_violation_count);
 }
 
+static void centered_hairline_and_paint_order(ScryTestCtx *ctx) {
+    ScryDesignLintConfig cfg = scry_design_lint_default_config();
+    ScryDesignLintSummary s;
+    ScryFinding f[6];
+    size_t n;
+    ScryUiNode centered[] = {
+        {.id = "icon", .parent_index = -1, .frame_pt = {12, 10, 24, 24}},
+        {.id = "label", .parent_index = -1, .frame_pt = {40, 12, 80, 20}}
+    };
+    SCRY_CHECK(ctx, scry_design_lint(centered, 2, &cfg, f, 6, &n, &s));
+    SCRY_CHECK(ctx, n == 0 && !s.alignment_near_miss_count);
+    centered[1].frame_pt.y = 11;
+    SCRY_CHECK(ctx, scry_design_lint(centered, 2, &cfg, f, 6, &n, &s));
+    SCRY_CHECK(ctx, n == 1 && s.alignment_near_miss_count == 1 && f[0].code == SCRY_DEFECT_ALIGNMENT_DRIFT);
+
+    ScryUiNode divided[] = {
+        {.id = "row1", .parent_index = -1, .frame_pt = {0, 0, 200, 24}},
+        {.id = "rule", .parent_index = -1, .frame_pt = {0, 24, 200, 1}},
+        {.id = "row2", .parent_index = -1, .frame_pt = {0, 28, 200, 24}}
+    };
+    SCRY_CHECK(ctx, scry_design_lint(divided, 3, &cfg, f, 6, &n, &s));
+    SCRY_CHECK(ctx, n == 0 && !s.spacing_rhythm_violation_count);
+    divided[2].frame_pt.y = 27;
+    SCRY_CHECK(ctx, scry_design_lint(divided, 3, &cfg, f, 6, &n, &s));
+    SCRY_CHECK(ctx, n == 1 && s.spacing_rhythm_violation_count == 1 && !strcmp(f[0].target_id, "row1"));
+
+    ScryUiNode stacked[] = {
+        {.id = "under", .parent_index = -1, .frame_pt = {0, 0, 60, 20}},
+        {.id = "over", .parent_index = -1, .frame_pt = {40, 0, 40, 20}}
+    };
+    SCRY_CHECK(ctx, scry_design_lint(stacked, 2, &cfg, f, 6, &n, &s));
+    SCRY_CHECK(ctx, n == 1 && f[0].code == SCRY_DEFECT_SIBLING_OVERLAP && !strcmp(f[0].target_id, "over"));
+    SCRY_CHECK(ctx, strstr(f[0].summary, "under") != NULL);
+}
+
 static void destructive_proximity(ScryTestCtx *ctx) {
     ScryUiNode nodes[] = {
         {.id = "save", .parent_index = -1, .frame_pt = {0, 0, 20, 20}, .is_primary_action = true},
@@ -151,6 +186,7 @@ void scry_run_design_lint_tests(ScryTestCtx *ctx) {
     SCRY_RUN_TEST(ctx, clean_layout_and_census);
     SCRY_RUN_TEST(ctx, overlap_clip_truncation);
     SCRY_RUN_TEST(ctx, misaligned_rails_and_spacing);
+    SCRY_RUN_TEST(ctx, centered_hairline_and_paint_order);
     SCRY_RUN_TEST(ctx, destructive_proximity);
     SCRY_RUN_TEST(ctx, probe_insets);
 }

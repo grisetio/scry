@@ -137,9 +137,72 @@ static int scry_policy_add_entry(ScrySandboxPolicy *policy, const char *orig, co
     return 0;
 }
 
+static int scry_policy_add_unix(ScrySandboxPolicy *policy, const char *orig, size_t orig_len,
+                                const char *proxy, size_t proxy_len)
+{
+    char from[SCRY_MAX_PATH], to[SCRY_MAX_PATH];
+    int rc = scry_policy_parse_path(orig, orig_len, from, sizeof(from));
+    if (!rc) rc = scry_policy_parse_path(proxy, proxy_len, to, sizeof(to));
+    return rc ? rc : scry_policy_add_entry(policy, from, to);
+}
+
+static uint16_t scry_loopback_port(const char *address, bool url)
+{
+    if (!address) return 0;
+    const char *v4 = "127.0.0.1:", *v6 = "[::1]:";
+    if (!strncmp(address, v4, strlen(v4))) address += strlen(v4);
+    else if (!strncmp(address, v6, strlen(v6))) address += strlen(v6);
+    else return 0;
+    unsigned port = 0;
+    while (*address >= '0' && *address <= '9') {
+        port = port * 10 + (unsigned)(*address++ - '0');
+        if (port > UINT16_MAX) return 0;
+    }
+    return !*address || (url && strchr("/?#", *address)) ? (uint16_t)port : 0;
+}
+
+static int scry_policy_parse_json(ScrySandboxPolicy *policy, const char *map, size_t len)
+{
+    json_t *root = json_loadb(map, len, JSON_REJECT_DUPLICATES, NULL);
+    if (!json_is_object(root)) {
+        json_decref(root);
+        return -EINVAL;
+    }
+    int rc = 0;
+    const char *key;
+    json_t *value;
+    json_object_foreach(root, key, value) {
+        const char *proxy = json_string_value(value);
+        if (!*key || !proxy || !*proxy) {
+            rc = -EINVAL;
+        } else if (*key == '/') {
+            rc = *proxy == '/' ? scry_policy_add_unix(policy, key, strlen(key), proxy, strlen(proxy)) : -EINVAL;
+        } else if (!strncmp(proxy, "http://", 7)) {
+            uint16_t port = scry_loopback_port(proxy + 7, true);
+            if (!port) {
+                rc = -EINVAL;
+                break;
+            }
+            if (!policy->ports) policy->ports = calloc(json_object_size(root), sizeof(*policy->ports));
+            if (!policy->ports) {
+                rc = -ENOMEM;
+                break;
+            }
+            policy->ports[policy->port_count++] = port;
+        } else {
+            rc = -EINVAL;
+        }
+        if (rc) break;
+    }
+    json_decref(root);
+    return rc;
+}
+
 static int scry_policy_parse_world_map(ScrySandboxPolicy *policy, const char *map)
 {
-    const char *cursor = map;
+    size_t len;
+    const char *cursor = scry_trim(map, map + strlen(map), &len);
+    if (*cursor == '{') return scry_policy_parse_json(policy, cursor, len);
     while (*cursor != '\0') {
         const char *seg_end = cursor;
         while (*seg_end != '\0' && *seg_end != ',' && *seg_end != ';') {
@@ -156,17 +219,7 @@ static int scry_policy_parse_world_map(ScrySandboxPolicy *policy, const char *ma
             size_t proxy_len = 0;
             const char *orig = scry_trim(seg, eq, &orig_len);
             const char *proxy = scry_trim(eq + 1, seg + seg_len, &proxy_len);
-            char orig_buf[SCRY_MAX_PATH];
-            char proxy_buf[SCRY_MAX_PATH];
-            int rc = scry_policy_parse_path(orig, orig_len, orig_buf, sizeof(orig_buf));
-            if (rc != 0) {
-                return rc;
-            }
-            rc = scry_policy_parse_path(proxy, proxy_len, proxy_buf, sizeof(proxy_buf));
-            if (rc != 0) {
-                return rc;
-            }
-            rc = scry_policy_add_entry(policy, orig_buf, proxy_buf);
+            int rc = scry_policy_add_unix(policy, orig, orig_len, proxy, proxy_len);
             if (rc != 0) {
                 return rc;
             }
@@ -226,6 +279,7 @@ void scry_sandbox_policy_destroy(ScrySandboxPolicy *policy)
         return;
     }
     free(policy->entries);
+    free(policy->ports);
     memset(policy, 0, sizeof(*policy));
 }
 
@@ -301,6 +355,13 @@ ScryPolicyDecision scry_sandbox_eval_unix_connect(const ScrySandboxPolicy *polic
 ScryPolicyDecision scry_sandbox_eval_inet_connect(const ScrySandboxPolicy *policy, const char *addr_desc)
 {
     ScrySandboxMode mode = policy != NULL ? policy->mode : SCRY_SANDBOX_DENY;
+    if (policy && policy->port_count) {
+        uint16_t port = scry_loopback_port(addr_desc, false);
+        for (size_t i = 0; i < policy->port_count; ++i) {
+            if (policy->ports[i] == port)
+                return scry_decision(SCRY_POLICY_ALLOW, NULL, "world proxy %s%s", addr_desc, "");
+        }
+    }
     ScryPolicyAction action = scry_mode_action(mode);
     const char *verb = action == SCRY_POLICY_ALLOW ? "allowed (sandbox off)" : action == SCRY_POLICY_RECORD ? "recorded" : "denied";
     return scry_decision(action, NULL, "network connect %s %s", addr_desc != NULL ? addr_desc : "?", verb);

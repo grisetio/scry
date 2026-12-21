@@ -24,12 +24,15 @@ CLI_OBJS := $(patsubst $(ROOT)/src/cli/%.c,$(OBJ)/cli/%.o,$(CLI_SRCS))
 ALL_OBJS := $(IPC_OBJ) $(WORLD_OBJS) $(DAEMON_OBJS) $(CLI_OBJS)
 ALL_DEPS := $(ALL_OBJS:.o=.d)
 
+CORE_LIB := $(ROOT)/.work/build/core/libscry_core.a
+CORE_LDFLAGS := -framework Accelerate -framework CoreGraphics -framework ImageIO -framework CoreFoundation -lm
+
 LIB_IPC := $(BUILD)/libscry_ipc.a
 LIB_WORLD := $(BUILD)/libscry_world.a
 BIN_SCRYD := $(BUILD)/scryd
 BIN_SCRY := $(BUILD)/scry
 
-.PHONY: all scryd scry test clean
+.PHONY: all scryd scry test clean core-lib
 
 all: scryd scry
 
@@ -53,6 +56,11 @@ $(OBJ)/cli/%.o: $(ROOT)/src/cli/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(DEPFLAGS) $(CFLAGS) -c $< -o $@
 
+core-lib:
+	@$(MAKE) --no-print-directory -s -C "$(ROOT)/src/core" lib
+
+$(CORE_LIB): core-lib
+
 $(LIB_IPC): $(IPC_OBJ)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
@@ -61,9 +69,9 @@ $(LIB_WORLD): $(WORLD_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
-$(BIN_SCRYD): $(DAEMON_OBJS) $(LIB_WORLD) $(LIB_IPC)
+$(BIN_SCRYD): $(DAEMON_OBJS) $(LIB_WORLD) $(LIB_IPC) core-lib
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DAEMON_OBJS) $(LIB_WORLD) $(LIB_IPC) -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS) $(DAEMON_OBJS) $(LIB_WORLD) $(LIB_IPC) $(CORE_LIB) -o $@ $(LDFLAGS) $(CORE_LDFLAGS)
 
 $(BIN_SCRY): $(CLI_OBJS) $(LIB_IPC)
 	@mkdir -p $(dir $@)

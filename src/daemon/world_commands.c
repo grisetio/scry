@@ -6,6 +6,7 @@ bool start_world(Action *a, json_t *initial) {
     const char *config = str(s->options, "world", NULL);
     ScryWorld *w = s->world = scry_world_create(s->dir, s->dir);
     if (!w) goto error;
+    scry_world_set_home(w, s->home);
     if (config && *config && scry_world_load_config(w, config, err, sizeof(err))) goto error;
     if (initial && scry_world_import_frozen(w, initial, err, sizeof(err))) goto error;
     json_t *map = scry_world_build_map_json(w);
@@ -69,9 +70,11 @@ static int clock_command(Action *a) {
     json_object_update(a->data, clock);
     PUT(a->data, "fired_timers", json_integer((json_int_t)fired));
     json_t *params = json_deep_copy(a->args);
-    PUT(params, "action", json_string(verb));
-    PUT(params, "op", json_string(verb));
+    bool fire = eq(verb, "fire_next_timer");
+    PUT(params, "action", json_string(fire ? "fire-next-timer" : verb));
+    PUT(params, "op", json_string(fire ? "fire-next-timer" : verb));
     if (eq(verb, "step")) PUT(params, "delta_ns", json_integer((json_int_t)ns));
+    if (fire) PUT(params, "time_ns", json_integer((json_int_t)ns));
     json_object_set(params, "clock", clock);
     json_t *reply = probe_call(a, SCRY_PROBE_OP_CLOCK, params);
     json_decref(params);
@@ -150,6 +153,45 @@ void world_command(Action *a) {
         json_decref(show);
         PUT(a->data, "world_map", scry_world_build_map_json(w));
     }
+}
+
+static bool observed(Action *a) {
+    if (refresh(a, false)) return true;
+    json_decref(a->error);
+    a->error = NULL;
+    PUT(a->data, "observation_gap", json_string("tree refresh failed around the world step"));
+    return false;
+}
+
+void world_step(Action *a, json_t *step) {
+    Session *s = a->s;
+    bool watch = step && s->probe >= 0 && (eq(a->cmd, "world.release") || !strncmp(a->cmd, "clock.", 6));
+    Tree before = {0};
+    if (watch && observed(a)) {
+        before = s->live;
+        s->live = (Tree){0};
+        if (!(s->live.data = json_incref(before.data))) watch = false;
+        else {
+            s->live.items = calloc(before.count + 1, sizeof(*before.items));
+            s->live.index = json_incref(before.index);
+            if (s->live.items) memcpy(s->live.items, before.items, before.count * sizeof(*before.items));
+            s->live.count = s->live.items ? before.count : 0;
+        }
+    } else watch = false;
+    world_command(a);
+    if (watch && !a->error) {
+        Tree prior = s->live;
+        s->live = (Tree){0};
+        a->phase = PHASE_ASYNC;
+        if (observed(a)) tree_clear(&prior);
+        else s->live = prior;
+        settle(a, 200);
+        a->phase = PHASE_IDLE;
+        compare(a, &before);
+    }
+    probe_drain(s);
+    if (step) analyze(a, watch ? &before : &s->live, NULL, NULL, 0);
+    tree_clear(&before);
 }
 
 void cached_observations(Action *a) {

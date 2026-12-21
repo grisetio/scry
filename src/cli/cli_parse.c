@@ -238,7 +238,10 @@ static int parse_open(int argc, char **argv, json_t *args, char *err, size_t err
     bool has_hs = false;
     int64_t hs_ms = 0;
     json_t *target_argv = json_array();
-    if (!target_argv) {
+    json_t *target_env = json_object();
+    if (!target_argv || !target_env) {
+        json_decref(target_argv);
+        json_decref(target_env);
         set_err(err, err_size, "out of memory");
         return -1;
     }
@@ -288,6 +291,24 @@ static int parse_open(int argc, char **argv, json_t *args, char *err, size_t err
                 goto fail;
             }
             probe_dylib = val;
+        } else if (match_flag(arg, "--env", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--env", &val, err, err_size) != 0) {
+                goto fail;
+            }
+            const char *eqs = strchr(val, '=');
+            if (!eqs || eqs == val) {
+                set_err(err, err_size, "invalid --env '%s' (expected NAME=VALUE)", val);
+                goto fail;
+            }
+            char name[256];
+            size_t name_len = (size_t)(eqs - val);
+            if (name_len >= sizeof(name)) {
+                set_err(err, err_size, "--env name too long");
+                goto fail;
+            }
+            memcpy(name, val, name_len);
+            name[name_len] = '\0';
+            json_object_set_new(target_env, name, json_string(eqs + 1));
         } else if (match_flag(arg, "--ttl-ms", &inl)) {
             if (take_val(argc, argv, &i, inl, "--ttl-ms", &val, err, err_size) != 0) {
                 goto fail;
@@ -353,12 +374,26 @@ static int parse_open(int argc, char **argv, json_t *args, char *err, size_t err
     if (session) {
         json_object_set_new(args, "session", json_string(session));
     }
+    if (!probe_dylib) {
+        const char *env_dylib = getenv(SCRY_ENV_PROBE_DYLIB);
+        if (env_dylib && env_dylib[0]) {
+            probe_dylib = env_dylib;
+        }
+    }
     if (probe_dylib) {
         json_object_set_new(
             args,
             "probe_dylib",
-            json_string(resolve_caller_path(probe_dylib, true, dylib_buf, sizeof(dylib_buf))));
+            json_string(strcmp(probe_dylib, SCRY_PROBE_DYLIB_NONE) == 0 ?
+                            SCRY_PROBE_DYLIB_NONE :
+                            resolve_caller_path(probe_dylib, true, dylib_buf, sizeof(dylib_buf))));
     }
+    if (json_object_size(target_env)) {
+        json_object_set_new(args, "env", target_env);
+    } else {
+        json_decref(target_env);
+    }
+    target_env = NULL;
     if (has_ttl) {
         json_object_set_new(args, "ttl_ms", json_integer(ttl_ms));
     }
@@ -369,6 +404,7 @@ static int parse_open(int argc, char **argv, json_t *args, char *err, size_t err
 
 fail:
     json_decref(target_argv);
+    json_decref(target_env);
     return -1;
 }
 
@@ -1731,6 +1767,8 @@ static int parse_hunt(int argc, char **argv, json_t *args, char *err, size_t err
                 return -1;
             }
             vary = val;
+        } else if (strcmp(argv[i], "--no-shrink") == 0) {
+            json_object_set_new(args, "no_shrink", json_true());
         } else if (argv[i][0] == '-') {
             set_err(err, err_size, "unknown option '%s' for hunt", argv[i]);
             return -1;
@@ -1751,11 +1789,25 @@ static int parse_hunt(int argc, char **argv, json_t *args, char *err, size_t err
 }
 
 static int parse_repro(int argc, char **argv, json_t *args, char *err, size_t err_size) {
-    if (argc != 2) {
+    const char *finding_id = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--no-shrink") == 0) {
+            json_object_set_new(args, "no_shrink", json_true());
+        } else if (argv[i][0] == '-' && strcmp(argv[i], "-") != 0) {
+            set_err(err, err_size, "unknown option '%s' for repro", argv[i]);
+            return -1;
+        } else if (!finding_id) {
+            finding_id = argv[i];
+        } else {
+            set_err(err, err_size, "unexpected argument '%s' for repro", argv[i]);
+            return -1;
+        }
+    }
+    if (!finding_id) {
         set_err(err, err_size, "repro requires <finding-id>");
         return -1;
     }
-    json_object_set_new(args, "finding_id", json_string(argv[1]));
+    json_object_set_new(args, "finding_id", json_string(finding_id));
     return 0;
 }
 
@@ -1995,7 +2047,9 @@ int scry_cli_parse_argv(
         return -1;
     }
     memset(out, 0, sizeof(*out));
-    snprintf(out->session, sizeof(out->session), "%s", SCRY_DEFAULT_SESSION_NAME);
+    const char *env_session = getenv(SCRY_ENV_SESSION);
+    bool env_ok = env_session && env_session[0] && strlen(env_session) < sizeof(out->session);
+    snprintf(out->session, sizeof(out->session), "%s", env_ok ? env_session : SCRY_DEFAULT_SESSION_NAME);
 
     if (argc <= 1) {
         set_err(err_buf, err_size, "missing command (use --help for usage)");
@@ -2118,7 +2172,7 @@ void scry_cli_print_usage(void) {
         "\n"
         "Global flags (accepted before or after subcommand):\n"
         "  --json                 Emit single JSON response object on stdout\n"
-        "  --session NAME         Target session name (default: default)\n"
+        "  --session NAME         Target session name (default: $SCRY_SESSION, else default)\n"
         "  --state-dir PATH       Override scry state directory\n"
         "  --socket PATH          Override scryd Unix socket path\n"
         "  --verbose              Show full untruncated diagnostic lines\n"
@@ -2126,8 +2180,8 @@ void scry_cli_print_usage(void) {
         "\n"
         "Session & Lifecycle:\n"
         "  open <binary> [--stage layout|glass] [--host vm|local] [--world PATH]\n"
-        "       [--probe-dylib PATH] [--ttl-ms N] [--sandbox deny-default|observe]\n"
-        "       [--handshake-timeout-ms N] [-- <target_args...>]\n"
+        "       [--probe-dylib PATH|none] [--env NAME=VALUE]... [--ttl-ms N]\n"
+        "       [--sandbox deny-default|observe] [--handshake-timeout-ms N] [-- <target_args...>]\n"
         "  reload [--build \"<cmd>\"] [--replay]\n"
         "  redo | status | close [--all] | doctor | ping | shutdown | daemon-stop\n"
         "  stage layout|glass [--host vm|local]\n"
@@ -2152,7 +2206,8 @@ void scry_cli_print_usage(void) {
         "  world rule <target> [--delay MS] [--error '<json>'] [--drop] [--once]\n"
         "  world hold <target> [--as ID] | release <ID> | record <sock> [--read-only] --out <file>\n"
         "  clock freeze | resume | step +DURATION | fire-next-timer\n"
-        "  sweep [--axes ...] [--budget 30s] | hunt <id> --vary <axes> | repro <id>\n"
+        "  sweep [--axes ...] [--budget 30s] | hunt <id> --vary <axes> [--no-shrink]\n"
+        "  repro <id> [--no-shrink]\n"
         "  keep|promote <name> [--out tests/<name>.scry] | verify <a.scry...> [--stage layout|glass]\n"
         "  verdict\n";
     fputs(k_usage, stdout);

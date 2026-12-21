@@ -34,9 +34,9 @@ json_t *fidelity(Session *s) {
     char stamp[SCRY_MAX_TEXT];
     scry_format_fidelity_stamp(&l, NULL, stamp, sizeof(stamp));
     json_t *ledger = json_pack("{s:s,s:s,s:s,s:s,s:s,s:f,s:i,s:i,s:i,s:o,s:o,s:s}",
-        "stage", scry_stage_name(l.stage), "host", scry_stage_host_name(l.stage),
-        "input", scry_input_path_name(l.input_path), "capture", scry_capture_path_name(l.capture_path),
-        "time", scry_time_source_name(l.time_source), "backing_scale", l.backing_scale,
+        "stage", scry_ipc_stage_name(l.stage), "host", scry_stage_host_name(l.stage),
+        "input", scry_ipc_input_path_name(l.input_path), "capture", scry_ipc_capture_path_name(l.capture_path),
+        "time", scry_ipc_time_source_name(l.time_source), "backing_scale", l.backing_scale,
         "nominal_hz", (int)l.nominal_hz, "verified_mask", (int)l.verified_mask,
         "unverified_mask", (int)l.unverified_mask, "verified", capabilities(l.verified_mask),
         "unverified", capabilities(l.unverified_mask), "stamp", stamp);
@@ -97,10 +97,8 @@ static void route(Action *a, json_t *step) {
         reject(a, reason, "Session %s is not running", s->name);
     } else if (eq(cmd, "redo") || eq(cmd, "hunt") || eq(cmd, "repro")) journal_command(a);
     else if (eq(cmd, "see")) see(a);
-    else if (eq(cmd, "world.show") || (step && strchr(cmd, '.'))) {
-        world_command(a);
-        if (step) analyze(a, &s->live, NULL);
-    } else if (step) act(a, step);
+    else if (eq(cmd, "world.show") || (step && strchr(cmd, '.'))) world_step(a, step);
+    else if (step) act(a, step);
     else if (eq(cmd, "look") || eq(cmd, "film") || eq(cmd, "zoom") ||
              eq(cmd, "matrix") || eq(cmd, "measure") || eq(cmd, "sweep")) perceive(a);
     else reject(a, "UNKNOWN_COMMAND", "Unknown command %s", cmd);
@@ -137,6 +135,7 @@ json_t *execute(Session *s, const char *cmd, json_t *args, bool record) {
     s->active = s->executing > 1 ? parent : s->last_action;
     s->executing--;
     trim_utf8(a.summary);
+    json_decref(a.ambient);
     json_t *result = json_pack("{s:s,s:s,s:I,s:I,s:I,s:s,s:o,s:o,s:o,s:o}",
         "cmd", cmd, "session", s->name, "action_id", (json_int_t)a.id, "generation", (json_int_t)s->generation,
         "duration_us", (json_int_t)((now - a.start) / 1000), "summary", a.summary, "deltas", a.deltas,

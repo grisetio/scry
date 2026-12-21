@@ -1,6 +1,8 @@
 #include "daemon.h"
 
 #include <crt_externs.h>
+#include <libgen.h>
+#include <mach-o/dyld.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -27,6 +29,105 @@ static bool find_binary(const char *binary, char *out) {
     return executable(binary, out);
 }
 
+static const char *reserved_env[] = {SCRY_ENV_PROBE_SOCKET, SCRY_ENV_PROBE_EVIDENCE_DIR, SCRY_ENV_WORLD_MAP,
+                                     SCRY_ENV_SANDBOX_MODE, "DYLD_INSERT_LIBRARIES", "HOME", "CFFIXED_USER_HOME"};
+
+static bool executable_dir(char *out, size_t size) {
+    char raw[SCRY_MAX_PATH], real[SCRY_MAX_PATH];
+    uint32_t length = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &length) || !realpath(raw, real)) return false;
+    char *dir = dirname(real);
+    return dir && snprintf(out, size, "%s", dir) < (int)size;
+}
+
+static bool readable(const char *path, char *out) {
+    struct stat st;
+    return path && *path && !stat(path, &st) && S_ISREG(st.st_mode) && !access(path, R_OK) && realpath(path, out);
+}
+
+static bool default_probe(char *out) {
+    char dir[SCRY_MAX_PATH], candidate[SCRY_MAX_PATH];
+    if (!executable_dir(dir, sizeof(dir))) return false;
+    const char *siblings[] = {"%s/libscry_probe.dylib", "%s/../lib/libscry_probe.dylib"};
+    for (size_t i = 0; i < COUNT(siblings); i++) {
+        if (snprintf(candidate, sizeof(candidate), siblings[i], dir) < (int)sizeof(candidate) &&
+            readable(candidate, out)) return true;
+    }
+    for (int depth = 0; depth < 8; depth++) {
+        if (snprintf(candidate, sizeof(candidate), "%s/src/probe/build/libscry_probe.dylib", dir) <
+                (int)sizeof(candidate) && readable(candidate, out)) return true;
+        char *slash = strrchr(dir, '/');
+        if (!slash || slash == dir) break;
+        *slash = 0;
+    }
+    return false;
+}
+
+bool resolve_glassd(char *out) {
+    const char *configured = getenv(SCRY_ENV_GLASS_BIN);
+    if (configured && *configured) return executable(configured, out);
+    char dir[SCRY_MAX_PATH], candidate[SCRY_MAX_PATH];
+    return executable_dir(dir, sizeof(dir)) &&
+           snprintf(candidate, sizeof(candidate), "%s/scry-glassd", dir) < (int)sizeof(candidate) &&
+           executable(candidate, out);
+}
+
+static bool probe_library(Action *a, json_t *options) {
+    json_t *value = GET(options, "probe_dylib");
+    if (value && !json_is_null(value) && !json_is_string(value)) {
+        reject(a, "INVALID_ARGUMENT", "probe_dylib must be a path or none");
+        return false;
+    }
+    const char *requested = json_string_value(value);
+    if (eq(requested, SCRY_PROBE_DYLIB_NONE)) return true;
+    const char *source = requested && *requested ? requested : getenv(SCRY_ENV_PROBE_DYLIB);
+    char path[SCRY_MAX_PATH];
+    if (eq(source, SCRY_PROBE_DYLIB_NONE)) {
+        PUT(options, "probe_dylib", json_string(SCRY_PROBE_DYLIB_NONE));
+        return true;
+    }
+    if (source && *source) {
+        if (!readable(source, path)) {
+            reject(a, "PROBE_DYLIB_MISSING", "Probe library not found: %s", source);
+            return false;
+        }
+    } else if (!default_probe(path)) {
+        reject(a, "PROBE_DYLIB_MISSING",
+               "No libscry_probe.dylib beside scryd, in ../lib or src/probe/build; pass --probe-dylib PATH or none");
+        return false;
+    }
+    PUT(options, "probe_dylib", json_string(path));
+    return true;
+}
+
+static bool user_env(Action *a, json_t *options) {
+    json_t *env = GET(options, "env");
+    if (!env || json_is_null(env)) return true;
+    if (!json_is_object(env)) {
+        reject(a, "INVALID_ARGUMENT", "env must map names to string values");
+        return false;
+    }
+    const char *key;
+    json_t *value;
+    json_object_foreach(env, key, value) {
+        bool named = *key && !isdigit((unsigned char)*key);
+        for (const char *p = key; *p; p++) {
+            if (!isalnum((unsigned char)*p) && *p != '_') named = false;
+        }
+        if (!named || !json_is_string(value)) {
+            reject(a, "INVALID_ARGUMENT", "Invalid environment entry %s", key);
+            return false;
+        }
+        for (size_t i = 0; i < COUNT(reserved_env); i++) {
+            if (eq(key, reserved_env[i])) {
+                reject(a, "RESERVED_ENV", "%s is owned by scryd and cannot be overridden", key);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool launch_options(Action *a, json_t *options) {
     char binary[SCRY_MAX_PATH];
     const char *input = str(options, "binary", "");
@@ -35,15 +136,20 @@ bool launch_options(Action *a, json_t *options) {
         return false;
     }
     PUT(options, "binary", json_string(binary));
-    const char *probe = str(options, "probe_dylib", getenv(SCRY_ENV_PROBE_DYLIB));
-    if (probe && *probe) {
-        char path[SCRY_MAX_PATH];
-        struct stat st;
-        if (stat(probe, &st) || !S_ISREG(st.st_mode) || access(probe, R_OK) || !realpath(probe, path)) {
-            reject(a, "PROBE_DYLIB_MISSING", "Probe library not found: %s", probe);
+    if (!user_env(a, options) || !probe_library(a, options)) return false;
+    const char *stage = str(options, "stage", "layout");
+    const char *host = str(options, "host", eq(stage, "layout") ? "local" : "vm");
+    char glassd[SCRY_MAX_PATH] = "";
+    if (eq(stage, "glass") && eq(host, "local") && resolve_glassd(glassd))
+        PUT(options, "glass_bin", json_string(glassd));
+    else if (eq(stage, "glass") && !GET(options, "glass_bin")) {
+        if (!eq(str(options, "probe_dylib", ""), SCRY_PROBE_DYLIB_NONE)) {
+            reject(a, "STAGE_UNAVAILABLE", "%s/%s is unavailable: no %s backend (set %s or install it beside scryd)",
+                   stage, host, eq(host, "vm") ? "scry-vmd" : "scry-glassd", SCRY_ENV_GLASS_BIN);
             return false;
         }
-        PUT(options, "probe_dylib", json_string(path));
+    } else if (!eq(stage, "glass")) {
+        json_object_del(options, "glass_bin");
     }
     if (!GET(options, "argv")) PUT(options, "argv", json_array());
     json_t *args = GET(options, "argv");
@@ -62,10 +168,8 @@ bool launch_options(Action *a, json_t *options) {
         (GET(options, "handshake_timeout_ms") && !json_is_integer(GET(options, "handshake_timeout_ms"))) ||
         (GET(options, "world") && !json_is_string(GET(options, "world"))) ||
         (GET(options, "sandbox_mode") && !json_is_string(GET(options, "sandbox_mode"))) ||
-        !(eq(sandbox, "deny-default") || eq(sandbox, "observe")) ||
-        (GET(options, "probe_dylib") && !json_is_string(GET(options, "probe_dylib")) &&
-         !json_is_null(GET(options, "probe_dylib")))) {
-        reject(a, "INVALID_ARGUMENT", "Invalid argv, world, sandbox mode, library, TTL or handshake timeout");
+        !(eq(sandbox, "deny-default") || eq(sandbox, "observe"))) {
+        reject(a, "INVALID_ARGUMENT", "Invalid argv, world, sandbox mode, TTL or handshake timeout");
         return false;
     }
     a->s->timeout_ms = (int)timeout;
@@ -119,24 +223,35 @@ static pid_t spawn_logged(char *const argv[], char *const env[], const char *pat
 bool spawn_target(Action *a) {
     Session *s = a->s;
     json_t *options = s->options;
-    json_t *args = GET(options, "argv");
+    json_t *args = GET(options, "argv"), *user = GET(options, "env");
     json_t *map = scry_world_build_map_json(s->world);
     char *mapping = json_dumps(map, JSON_COMPACT | JSON_SORT_KEYS);
     PUT(a->data, "world_map", map);
+    const char *sandbox = eq(str(options, "sandbox_mode", "deny-default"), "observe") ? "record" : "deny";
     const char *keys[] = {SCRY_ENV_PROBE_SOCKET, SCRY_ENV_WORLD_MAP, SCRY_ENV_SANDBOX_MODE,
-                          "CFFIXED_USER_HOME", "HOME", "DYLD_INSERT_LIBRARIES", "SCRY_STAGE", "SCRY_HOST"};
-    const char *values[] = {s->socket, mapping, str(options, "sandbox_mode", "deny-default"),
-                            s->home, s->home, str(options, "probe_dylib", NULL),
-                            str(options, "stage", "layout"), str(options, "host", "local")};
+                          SCRY_ENV_PROBE_EVIDENCE_DIR, "CFFIXED_USER_HOME", "HOME", "DYLD_INSERT_LIBRARIES",
+                          "SCRY_STAGE", "SCRY_HOST"};
+    const char *dylib = str(options, "probe_dylib", NULL);
+    const char *values[] = {s->socket, mapping, sandbox, s->evidence, s->home, s->home,
+                            eq(dylib, SCRY_PROBE_DYLIB_NONE) ? NULL : dylib, str(options, "stage", "layout"),
+                            str(options, "host", "local")};
+    const char *glassd = str(options, "glass_bin", NULL);
     char **parent = *_NSGetEnviron();
-    size_t entries = 0, used = 0;
+    size_t entries = 0, used = 0, extra = json_object_size(user);
     while (parent[entries]) entries++;
-    char **env = calloc(entries + COUNT(keys) + 1, sizeof(*env));
-    char **argv = calloc(json_array_size(args) + 2, sizeof(*argv));
+    char **env = calloc(entries + COUNT(keys) + extra + 1, sizeof(*env));
+    char **argv = calloc(json_array_size(args) + 6, sizeof(*argv));
     bool ok = env && argv && mapping;
     for (size_t i = 0; ok && i < COUNT(keys); i++) {
         if (!values[i] || !*values[i]) continue;
         if (asprintf(&env[used], "%s=%s", keys[i], values[i]) < 0) ok = false;
+        else used++;
+    }
+    const char *name;
+    json_t *value;
+    json_object_foreach(user, name, value) {
+        if (!ok) break;
+        if (asprintf(&env[used], "%s=%s", name, json_string_value(value)) < 0) ok = false;
         else used++;
     }
     size_t owned = used;
@@ -146,12 +261,23 @@ bool spawn_target(Action *a) {
             size_t n = strlen(keys[k]);
             if (!strncmp(parent[i], keys[k], n) && parent[i][n] == '=') replace = true;
         }
+        json_object_foreach(user, name, value) {
+            size_t n = strlen(name);
+            if (!strncmp(parent[i], name, n) && parent[i][n] == '=') replace = true;
+        }
         if (!replace) env[used++] = parent[i];
     }
     if (ok) {
-        argv[0] = (char *)str(options, "binary", "");
+        size_t n = 0;
+        if (glassd && *glassd) {
+            argv[n++] = (char *)glassd;
+            argv[n++] = "--host";
+            argv[n++] = (char *)str(options, "host", "local");
+            argv[n++] = "--";
+        }
+        argv[n++] = (char *)str(options, "binary", "");
         for (size_t i = 0; i < json_array_size(args); i++)
-            argv[i + 1] = (char *)json_string_value(json_array_get(args, i));
+            argv[n++] = (char *)json_string_value(json_array_get(args, i));
         s->pid = spawn_logged(argv, env, s->log);
         ok = s->pid > 0;
     }

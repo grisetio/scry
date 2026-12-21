@@ -112,8 +112,40 @@ static bool send_request(Session *s, uint64_t action, const char *op, json_t *pa
 void probe_quit(Session *s) {
     if (s->probe < 0 || stopping) return;
     json_t *empty = json_object();
-    send_request(s, s->active, SCRY_PROBE_OP_QUIT, empty, scry_monotonic_ns() + 10 * NS_PER_MS);
+    bool sent = send_request(s, s->active, SCRY_PROBE_OP_QUIT, empty, scry_monotonic_ns() + 10 * NS_PER_MS);
     json_decref(empty);
+    uint64_t deadline = scry_monotonic_ns() + 150 * NS_PER_MS;
+    while (sent && s->probe >= 0 && !child_exited(s) && scry_monotonic_ns() < deadline) {
+        struct pollfd p = {.fd = s->probe, .events = POLLIN};
+        if (poll(&p, 1, 10) <= 0) continue;
+        json_t *frame = NULL;
+        int rc = receive_json(s->probe, &s->line, &frame);
+        if (rc < 0) break;
+        if (!rc) continue;
+        bool reply = integer(frame, "id", -1) == (json_int_t)s->request_id;
+        if (!reply) async_frame(s, frame);
+        json_decref(frame);
+        if (reply) break;
+    }
+}
+
+json_t *probe_optional(Action *a, const char *op, json_t *params) {
+    Session *s = a->s;
+    Support *support = eq(op, SCRY_PROBE_OP_LOOK) ? &s->look : eq(op, SCRY_PROBE_OP_METRICS) ? &s->metrics : NULL;
+    if (a->error || (support && *support == UNSUPPORTED) || s->probe < 0) return NULL;
+    json_t *result = probe_call(a, op, params);
+    if (result) {
+        if (support) *support = SUPPORTED;
+        return result;
+    }
+    const char *code = str(a->error, "code", "");
+    if (eq(code, "TARGET_CRASH") || eq(code, "PROBE_TIMEOUT") || eq(code, "PROBE_DISCONNECTED") ||
+        eq(code, "PROBE_PROTOCOL")) return NULL;
+    if (support && (eq(code, "UNSUPPORTED") || eq(code, "UNKNOWN_OP") || eq(code, "NOT_SUPPORTED")))
+        *support = UNSUPPORTED;
+    json_decref(a->error);
+    a->error = NULL;
+    return NULL;
 }
 
 json_t *probe_call(Action *a, const char *op, json_t *params) {

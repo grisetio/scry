@@ -261,14 +261,10 @@ json_t *scry_json_from_event(const ScryEvent *ev)
     if (obj == NULL) {
         return NULL;
     }
-    bool ok = scry_set(obj, "v", json_integer(SCRY_IPC_VERSION))
-        && scry_set(obj, "type", json_string("event"))
-        && scry_set(obj, "seq", scry_json_u64(ev->seq))
-        && scry_set(obj, "action_id", scry_json_u64(ev->action_id))
+    bool ok = scry_set(obj, "seq", scry_json_u64(ev->seq))
         && scry_set(obj, "parent_seq", scry_json_u64(ev->parent_seq))
         && scry_set(obj, "monotonic_ns", scry_json_u64(ev->monotonic_ns))
         && scry_set(obj, "virtual_ns", scry_json_u64(ev->virtual_ns))
-        && scry_set(obj, "generation", json_integer((json_int_t)ev->generation))
         && scry_set(obj, "kind", SCRY_TEXT_FIELD(ev->kind))
         && scry_set(obj, "target_id", SCRY_TEXT_FIELD(ev->target_id))
         && scry_set(obj, "detail", SCRY_TEXT_FIELD(ev->detail))
@@ -301,16 +297,11 @@ json_t *scry_json_from_finding(const ScryFinding *f)
         json_decref(region);
         return NULL;
     }
-    ok = scry_set(obj, "v", json_integer(SCRY_IPC_VERSION))
-        && scry_set(obj, "type", json_string("finding"))
-        && scry_set(obj, "code", json_integer((json_int_t)f->code))
-        && scry_set(obj, "code_name", json_string(scry_defect_name(f->code)))
-        && scry_set(obj, "severity", json_integer((json_int_t)f->severity))
-        && scry_set(obj, "severity_name", json_string(scry_severity_name(f->severity)))
-        && scry_set(obj, "action_id", scry_json_u64(f->action_id))
+    ok = scry_set(obj, "region_pt", region)
+        && scry_set(obj, "code", json_string(scry_defect_name(f->code)))
+        && scry_set(obj, "severity", json_string(scry_severity_name(f->severity)))
         && scry_set(obj, "start_seq", scry_json_u64(f->start_seq))
         && scry_set(obj, "end_seq", scry_json_u64(f->end_seq))
-        && scry_set(obj, "region_pt", region)
         && scry_set(obj, "measured_value", scry_json_double(f->measured_value))
         && scry_set(obj, "threshold_value", scry_json_double(f->threshold_value))
         && scry_set(obj, "target_id", SCRY_TEXT_FIELD(f->target_id))
@@ -585,6 +576,12 @@ static void scry_ring_emit(const ScryEmitPlan *plan, json_t *obj)
     }
 }
 
+static json_t *scry_async_frame(const char *type, uint64_t action_id, uint32_t generation, json_t *body)
+{
+    return json_pack("{s:i,s:s,s:o,s:I,s:o}", "v", SCRY_IPC_VERSION, "type", type,
+                     "action_id", scry_json_u64(action_id), "generation", (json_int_t)generation, type, body);
+}
+
 uint64_t scry_ring_push_event(
     uint64_t action_id,
     uint64_t parent_seq,
@@ -625,7 +622,7 @@ uint64_t scry_ring_push_event(
     ScryEmitPlan plan = scry_ring_plan_emit_locked();
     pthread_mutex_unlock(&g_ring_lock);
     if (plan.fn != NULL) {
-        scry_ring_emit(&plan, scry_json_from_event(&ev));
+        scry_ring_emit(&plan, scry_async_frame("event", ev.action_id, ev.generation, scry_json_from_event(&ev)));
     }
     return ev.seq;
 }
@@ -660,10 +657,11 @@ int scry_ring_push_finding(const ScryFinding *finding)
     if ((unsigned)f.code < SCRY_RING_DEFECT_SLOTS) {
         g_ring.defect_counts[(unsigned)f.code]++;
     }
+    uint32_t generation = g_ring.generation;
     ScryEmitPlan plan = scry_ring_plan_emit_locked();
     pthread_mutex_unlock(&g_ring_lock);
     if (plan.fn != NULL) {
-        scry_ring_emit(&plan, scry_json_from_finding(&f));
+        scry_ring_emit(&plan, scry_async_frame("finding", f.action_id, generation, scry_json_from_finding(&f)));
     }
     return 0;
 }
@@ -797,41 +795,18 @@ char *scry_ipc_encode_line(json_t *obj, size_t *len_out)
     return line;
 }
 
-char *scry_ipc_encode_response_ok(int64_t id, json_t *result_borrowed, size_t *len_out)
+char *scry_ipc_encode_reply(int64_t id, uint64_t action_id, const char *code, const char *message,
+                            json_t *data_borrowed, size_t *len_out)
 {
-    if (len_out != NULL) {
-        *len_out = 0;
-    }
-    json_t *obj = json_object();
-    if (obj == NULL) {
-        return NULL;
-    }
-    json_t *result = result_borrowed != NULL ? json_incref(result_borrowed) : json_object();
-    bool ok = scry_set(obj, "v", json_integer(SCRY_IPC_VERSION))
-        && scry_set(obj, "id", json_integer((json_int_t)id))
-        && scry_set(obj, "ok", json_true())
-        && scry_set(obj, "result", result);
-    char *line = ok ? scry_ipc_encode_line(obj, len_out) : NULL;
-    json_decref(obj);
-    return line;
-}
-
-char *scry_ipc_encode_response_err(int64_t id, const char *error_msg, size_t *len_out)
-{
-    if (len_out != NULL) {
-        *len_out = 0;
-    }
-    json_t *obj = json_object();
-    if (obj == NULL) {
-        return NULL;
-    }
-    const char *msg = error_msg != NULL && error_msg[0] != '\0' ? error_msg : "error";
-    bool ok = scry_set(obj, "v", json_integer(SCRY_IPC_VERSION))
-        && scry_set(obj, "id", json_integer((json_int_t)id))
-        && scry_set(obj, "ok", json_false())
-        && scry_set(obj, "error", scry_json_text_n(msg, strlen(msg)));
-    char *line = ok ? scry_ipc_encode_line(obj, len_out) : NULL;
-    json_decref(obj);
+    if (len_out) *len_out = 0;
+    const char *description = message && *message ? message : "error";
+    json_t *error = code ? json_pack("{s:s,s:o}", "code", code, "message",
+                                     scry_json_text_n(description, strlen(description))) : json_null();
+    json_t *reply = json_pack("{s:i,s:s,s:I,s:o,s:b,s:o,s:o}",
+        "v", SCRY_IPC_VERSION, "type", "reply", "id", (json_int_t)id, "action_id", scry_json_u64(action_id),
+        "ok", !code, "error", error, "data", data_borrowed ? json_incref(data_borrowed) : json_object());
+    char *line = scry_ipc_encode_line(reply, len_out);
+    json_decref(reply);
     return line;
 }
 
@@ -847,6 +822,7 @@ int scry_ipc_parse_request(
     const char *line,
     size_t len,
     int64_t *id_out,
+    uint64_t *action_id_out,
     char *op_out,
     size_t op_cap,
     json_t **params_out,
@@ -857,6 +833,7 @@ int scry_ipc_parse_request(
     if (id_out != NULL) {
         *id_out = 0;
     }
+    if (action_id_out) *action_id_out = 0;
     if (op_out != NULL && op_cap > 0) {
         op_out[0] = '\0';
     }
@@ -897,6 +874,12 @@ int scry_ipc_parse_request(
     if (id_out != NULL) {
         *id_out = id_value;
     }
+    json_t *action = json_object_get(root, "action_id");
+    if (action && (!json_is_integer(action) || json_integer_value(action) < 0)) {
+        json_decref(root);
+        return scry_parse_fail(-EINVAL, err_out, err_cap, "action_id must be a nonnegative integer");
+    }
+    if (action_id_out) *action_id_out = (uint64_t)json_integer_value(action);
     json_t *v = json_object_get(root, "v");
     if (!json_is_integer(v) || json_integer_value(v) != SCRY_IPC_VERSION) {
         json_decref(root);

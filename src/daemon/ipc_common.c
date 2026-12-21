@@ -39,7 +39,7 @@ uint64_t scry_fnv1a_64(const void *data, size_t len) {
     return hash;
 }
 
-const char *scry_stage_name(ScryStage stage) {
+const char *scry_ipc_stage_name(ScryStage stage) {
     switch (stage) {
         case SCRY_STAGE_LAYOUT:
             return "layout";
@@ -61,7 +61,7 @@ const char *scry_stage_host_name(ScryStage stage) {
     return "local";
 }
 
-const char *scry_input_path_name(ScryInputPath path) {
+const char *scry_ipc_input_path_name(ScryInputPath path) {
     switch (path) {
         case SCRY_INPUT_IN_PROCESS:
             return "in-process";
@@ -71,7 +71,7 @@ const char *scry_input_path_name(ScryInputPath path) {
     return "in-process";
 }
 
-const char *scry_capture_path_name(ScryCapturePath path) {
+const char *scry_ipc_capture_path_name(ScryCapturePath path) {
     switch (path) {
         case SCRY_CAPTURE_LAYER:
             return "layer";
@@ -85,7 +85,7 @@ const char *scry_capture_path_name(ScryCapturePath path) {
     return "layer";
 }
 
-const char *scry_time_source_name(ScryTimeSource src) {
+const char *scry_ipc_time_source_name(ScryTimeSource src) {
     switch (src) {
         case SCRY_TIME_VIRTUAL:
             return "virtual";
@@ -95,7 +95,7 @@ const char *scry_time_source_name(ScryTimeSource src) {
     return "virtual";
 }
 
-const char *scry_severity_name(ScrySeverity sev) {
+const char *scry_ipc_severity_name(ScrySeverity sev) {
     switch (sev) {
         case SCRY_SEVERITY_INFO:
             return "info";
@@ -228,10 +228,10 @@ int scry_format_fidelity_stamp(
         buf,
         buf_size,
         "[stage=%s | input=%s | capture=%s | time=%s | host=%s]",
-        scry_stage_name(ledger->stage),
-        scry_input_path_name(ledger->input_path),
-        scry_capture_path_name(ledger->capture_path),
-        scry_time_source_name(ledger->time_source),
+        scry_ipc_stage_name(ledger->stage),
+        scry_ipc_input_path_name(ledger->input_path),
+        scry_ipc_capture_path_name(ledger->capture_path),
+        scry_ipc_time_source_name(ledger->time_source),
         host);
     if (n < 0 || (size_t)n >= buf_size) {
         return -1;

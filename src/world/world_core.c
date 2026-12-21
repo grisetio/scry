@@ -565,6 +565,25 @@ int scry_world_add_http_endpoint(
     return 0;
 }
 
+void scry_world_set_home(ScryWorld *w, const char *home) {
+    if (!w) {
+        return;
+    }
+    pthread_mutex_lock(&w->mu);
+    snprintf(w->home, sizeof(w->home), "%s", home ? home : "");
+    pthread_mutex_unlock(&w->mu);
+}
+
+static const char *home_relative(const char *logical) {
+    if (strncmp(logical, "~/", 2) == 0) {
+        return logical + 1;
+    }
+    if (strncmp(logical, "$HOME/", 6) == 0) {
+        return logical + 5;
+    }
+    return NULL;
+}
+
 json_t *scry_world_build_map_json(ScryWorld *w) {
     if (!w) {
         errno = EINVAL;
@@ -576,7 +595,13 @@ json_t *scry_world_build_map_json(ScryWorld *w) {
     }
     pthread_mutex_lock(&w->mu);
     for (size_t i = 0; i < w->ep_count; i++) {
-        json_object_set_new(map, w->eps[i]->logical, json_string(w->eps[i]->bound));
+        const WorldEndpoint *ep = w->eps[i];
+        const char *rest = ep->kind == WORLD_EP_UNIX && w->home[0] ? home_relative(ep->logical) : NULL;
+        char expanded[PATH_MAX + SCRY_MAX_PATH];
+        if (rest) {
+            snprintf(expanded, sizeof(expanded), "%s%s", w->home, rest);
+        }
+        json_object_set_new(map, rest ? expanded : ep->logical, json_string(ep->bound));
     }
     pthread_mutex_unlock(&w->mu);
     return map;
@@ -640,6 +665,7 @@ int scry_world_hold(ScryWorld *w, const char *target, const char *hold_id, char 
         w->hold_cap = ncap;
     }
     WorldHold *h = &w->holds[w->hold_count++];
+    h->captured = false;
     snprintf(h->id, sizeof(h->id), "%s", hold_id);
     snprintf(h->target, sizeof(h->target), "%s", target);
     char detail[SCRY_MAX_ID + 8];
