@@ -1,0 +1,13 @@
+.direnv/
+.run/
+.work/
+.scry/
+build/
+result
+result-*
+*.o
+*.a
+*.dylib
+*.dSYM/
+__pycache__/
+*.pyc
