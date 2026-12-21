@@ -41,7 +41,15 @@ Every human receipt has line 1 (`OK|FAIL <summary> · <duration_us>us · action 
 
 ### Host Readiness and Permissions
 
-Check local host readiness anytime with `scry doctor` (or `scry --json doctor`). `stage=layout` needs zero TCC permissions. For `stage=glass --host local` (live ScreenCaptureKit scanout and `CGEventPost` HID routing), macOS requires Screen Recording and Accessibility permissions; open `Scry.app` for guided permission onboarding and live doctor verification, or use `stage=glass --host vm` when a disposable macOS VM image is configured.
+Check local host readiness anytime with `scry doctor` (or `scry --json doctor`). `stage=layout` needs zero TCC permissions and never contacts `Scry.app`. `stage=glass --host vm` runs in a disposable macOS VM with its own permissions.
+
+`stage=glass --host local` is owned by the signed `Scry.app`. It holds the Accessibility, Screen Recording, Post Event, and Input Monitoring grants and runs the Glass engine itself, so the CLI never needs those permissions. Use it like this:
+
+1. Use the CLI inside the signed bundle (`/Applications/Scry.app/Contents/MacOS/scry`, or a `/usr/local/bin/scry` link to it). An ad-hoc or Nix-built `scry` is rejected with `HOST_CALLER_UNTRUSTED`, and a stale `scryd` with `DAEMON_SIGNATURE_MISMATCH` (run `scry shutdown`, then retry). `/Applications/Scry.app/Contents/share/scry/verify-install.sh --check-path --check-host` checks the install, the `PATH`, and host readiness in one step.
+2. `scry host status` (or `scry --json doctor`) reports `host_service`, the host's `tcc`, display and lock state, `caller.transport_authorized`, and `readiness` with every blocker and its recovery. `scry host start` launches `Scry.app` in the background when it is not running. Doctor never claims capabilities: `fidelity.verified` is always `[]` until a session exercises them.
+3. Every local Glass session needs a human-approved, scoped grant. Run `scry open <binary> --stage glass --host local` interactively and approve the card in `Scry.app`, or pre-authorize with `scry --session NAME host authorize --target <binary> --ttl-ms 300000 --token-out-fd 3` and pass the token with `--auth-token-fd 3` (or `SCRY_GLASS_AUTH_TOKEN`). Add `--non-interactive` in automation so a missing grant fails with `HOST_AUTH_REQUIRED` instead of waiting. Never put a token on the command line or in logs.
+4. Grants bind the session name, target path, attach mode, and sandbox mode. Another target fails with `HOST_AUTH_SCOPE_MISMATCH`, a second concurrent session with `HOST_LEASE_BUSY`, a revoked grant with `HOST_AUTH_REVOKED`, and `Scry.app` itself with `HOST_TARGET_FORBIDDEN`. `scry host grants` lists grants and `scry host revoke <grant-id>|--all` ends them and any session using them.
+5. Report every `HOST_*` code and the recovery text verbatim. Never fall back to another stage or host silently, and never claim a capability that `scry verdict` lists as unverified.
 
 ## Hybrid Addressing and Race Safety
 
@@ -113,6 +121,7 @@ Pass an empty string `""` for a pure mock endpoint, or a socket path / loopback 
 
 - `scry look [@REF] [--annotate] [--raw] [--out PATH]`: capture a native-resolution PNG out of band and return its path, dimensions, backing scale, and `image_rev`. Open the returned PNG directly when inspecting pixels.
 - `scry film [ACTION_ID|last] [--stage layout|glass] [--world "..."]`: capture and run-length encode native checkpoints for an action.
+- `scry film --live [--duration-ms MS]`: in a Glass session, capture a fresh live ScreenCaptureKit burst instead of replaying recorded action frames. The receipt reports `live_capture`, the frames with `display_time_ns`, the manifest, dropped frames, and whether 120 Hz was measured.
 - `scry zoom @REF --scale 4 --grid` (or `--scale 8`): integer-replicated loupe with pixel grid for inspecting clipping, alignment, and subpixel blur.
 - `scry diff <imgA> <imgB>`: pixel and perceptual (`local_ssim`, `oklab_delta_e`, `flash_score`) diff between two captures.
 - `scry matrix --axes appearance,contrast,scale,motion,rtl [--presets p1,p2]`: capture across appearance, accessibility, and locale variants.

@@ -167,9 +167,10 @@ src_skill=$root/skills/scry/SKILL.md
 src_plist=$script_dir/Info.plist.in
 src_distribution=$script_dir/distribution.xml.in
 src_postinstall=$script_dir/cli-postinstall.sh
+src_verify=$script_dir/verify-install.sh
 
 missing=()
-for f in "$app_bin" "$src_scry" "$src_scryd" "$src_glassd" "$src_vmd"; do
+for f in "$app_bin" "$src_scry" "$src_scryd" "$src_glassd" "$src_vmd" "$src_verify"; do
     [[ -f "$f" && -x "$f" ]] || missing+=("$f")
 done
 for f in "$app_icon" "$src_probe_dylib" "$src_probe_static" "$src_entitlements" "$src_skill" "$src_plist" "$src_distribution" "$src_postinstall"; do
@@ -180,9 +181,43 @@ if [[ ${#missing[@]} -gt 0 ]]; then
     die "${#missing[@]} required artifact(s) missing; run 'just build' and build apps/ScryApp, or pass --scry-app-bin/--app-icon"
 fi
 
+bounded_output() {
+    local out=$1
+    shift
+    /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home" TMPDIR="$work" LANG=C "$@" >"$out" 2>&1 &
+    local pid=$! ticks=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [[ "$ticks" -ge 100 ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    wait "$pid"
+}
+
+check_version() {
+    local label=$1 want=$2
+    shift 2
+    local got status=0
+    bounded_output "$work/version.out" "$@" || status=$?
+    got=$(head -n 1 "$work/version.out")
+    if [[ "$status" -ne 0 || "$got" != "$want" ]]; then
+        cat "$work/version.out" >&2
+        die "$label --version printed '$got' (exit $status), expected '$want'; SCRY_VERSION=$version must match SCRY_APP_VERSION compiled into the binaries (include/scry/glass_host.h)"
+    fi
+    note "$label --version: $got"
+}
+
 archs_of() {
     lipo -archs "$1" 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'
 }
+
+mkdir -p "$work/home"
+check_version scry "scry $version" "$src_scry" --version
+check_version ScryApp "$version" "$app_bin" --version
 
 target_archs=$(archs_of "$src_scry")
 [[ -n "$target_archs" ]] || die "$src_scry is not a Mach-O binary"
@@ -209,6 +244,7 @@ install -m 0755 "$src_vmd" "$contents/MacOS/scry-vmd"
 install -m 0755 "$src_probe_dylib" "$contents/lib/libscry_probe.dylib"
 install -m 0644 "$src_probe_static" "$contents/lib/libscry_probe.a"
 install -m 0644 "$src_entitlements" "$contents/share/scry/scry-vmd.entitlements"
+install -m 0755 "$src_verify" "$contents/share/scry/verify-install.sh"
 install -m 0644 "$app_icon" "$contents/Resources/AppIcon.icns"
 install -m 0644 "$src_skill" "$contents/Resources/skills/scry/SKILL.md"
 sed -e "s|@BUNDLE_ID@|$bundle_id|g" -e "s|@VERSION@|$version|g" -e "s|@MIN_OS@|$min_os|g" "$src_plist" >"$contents/Info.plist"
@@ -346,6 +382,15 @@ run "codesign --verify Scry.app" "$CODESIGN" --verify --deep --strict --verbose=
     || { cat "$log" >&2; die "cannot read scry-vmd entitlements"; }
 vz=$("$PLISTBUDDY" -c 'Print :com.apple.security.virtualization' "$work/scry-vmd.entitlements.plist" 2>/dev/null || true)
 [[ "$vz" == true ]] || die "signed scry-vmd lacks com.apple.security.virtualization=true (got '${vz:-absent}')"
+if [[ "$identity" == "-" ]]; then
+    verify_flags=(--allow-adhoc)
+else
+    verify_flags=(--allow-development-identity)
+fi
+if [[ "$verbose" -eq 1 ]]; then
+    verify_flags+=(--verbose)
+fi
+run "verify-install.sh" "$contents/share/scry/verify-install.sh" --app "$app" --bundle-id "$bundle_id" "${verify_flags[@]}"
 
 rm -rf "$dist/Scry.app"
 mv "$app" "$dist/Scry.app"

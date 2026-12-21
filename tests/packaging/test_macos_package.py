@@ -21,6 +21,9 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_SH = ROOT / "packaging" / "macos" / "package.sh"
+VERIFY_SH = ROOT / "packaging" / "macos" / "verify-install.sh"
+VERIFY_REL = "Contents/share/scry/verify-install.sh"
+ADHOC_GAP = "ad-hoc signature does not preserve TCC grants across rebuilds"
 CODESIGN = "/usr/bin/codesign"
 HDIUTIL = "/usr/bin/hdiutil"
 PKGUTIL = "/usr/sbin/pkgutil"
@@ -45,6 +48,7 @@ EXECUTABLES = (
     "Contents/MacOS/scry-vmd",
 )
 FIRST_PARTY_DYLIBS = ("Contents/lib/libscry_probe.dylib",)
+SCRIPTS = (VERIFY_REL,)
 DATA_FILES = (
     "Contents/Info.plist",
     "Contents/PkgInfo",
@@ -239,7 +243,7 @@ class LayoutTests(unittest.TestCase):
     def test_exact_file_set_and_modes(self) -> None:
         files = bundle_files(Ctx.app)
         vendored = vendored_dylibs()
-        expected_exec = set(EXECUTABLES) | set(FIRST_PARTY_DYLIBS) | set(vendored)
+        expected_exec = set(EXECUTABLES) | set(FIRST_PARTY_DYLIBS) | set(SCRIPTS) | set(vendored)
         expected_data = set(DATA_FILES)
         if any(Path(v).name.startswith("libjansson") for v in vendored):
             expected_data.add("Contents/Resources/licenses/jansson-LICENSE.txt")
@@ -279,6 +283,7 @@ class LayoutTests(unittest.TestCase):
             "Contents/share/scry/scry-vmd.entitlements": ROOT / "src" / "vm" / "scry-vmd.entitlements",
             "Contents/Resources/skills/scry/SKILL.md": ROOT / "skills" / "scry" / "SKILL.md",
             "Contents/lib/libscry_probe.a": ROOT / "src" / "probe" / "build" / "libscry_probe.a",
+            VERIFY_REL: VERIFY_SH,
         }
         for rel, src in pairs.items():
             with self.subTest(file=rel):
@@ -389,15 +394,222 @@ class MachOTests(unittest.TestCase):
         assert_bundled_loads(self, proc.stderr, "python3 ctypes probe load")
 
 
+def isolated_host_env(**extra: str) -> dict[str, str]:
+    return clean_env(
+        SCRY_APP_BUNDLE="",
+        SCRY_DISABLE_DEFAULT_APP_DISCOVERY="1",
+        SCRY_GLASS_HOST_SOCKET=str(Ctx.work / "no-host" / "glass-host.sock"),
+        **extra,
+    )
+
+
+def is_stub_app() -> bool:
+    return Ctx.app_source == "stub"
+
+
+class VersionTests(unittest.TestCase):
+    def test_scry_version_matches_info_plist(self) -> None:
+        proc = run([Ctx.app / "Contents" / "MacOS" / "scry", "--version"], env=clean_env(), cwd=Ctx.work)
+        self.assertEqual(proc.stdout.strip(), f"scry {Ctx.version}")
+        self.assertEqual(plist_of(Ctx.app / "Contents" / "Info.plist")["CFBundleShortVersionString"], Ctx.version)
+
+    def test_scryapp_version_matches_info_plist(self) -> None:
+        proc = run(
+            [Ctx.app / "Contents" / "MacOS" / "ScryApp", "--version"],
+            env=clean_env(DYLD_PRINT_LIBRARIES="1"),
+            cwd=Ctx.work,
+        )
+        self.assertEqual(proc.stdout.strip(), Ctx.version)
+        if not is_stub_app():
+            assert_bundled_loads(self, proc.stderr, "ScryApp --version")
+
+
+class ScryAppTests(unittest.TestCase):
+    def setUp(self) -> None:
+        if is_stub_app():
+            Ctx.gaps.append("ScryApp jansson vendoring and --self-check not exercised with the stub GUI binary")
+            self.skipTest("stub ScryApp")
+
+    def test_links_vendored_jansson(self) -> None:
+        _, deps, rpaths = load_commands(Ctx.app / "Contents" / "MacOS" / "ScryApp")
+        jansson = [d for d in deps if Path(d).name.startswith("libjansson")]
+        self.assertTrue(jansson, f"ScryApp does not link libjansson: {deps}")
+        for dep in jansson:
+            self.assertTrue(dep.startswith("@loader_path/../lib/libjansson"), dep)
+            self.assertTrue((Ctx.app / "Contents" / "lib" / Path(dep).name).is_file(), dep)
+        self.assertFalse([d for d in deps if d.startswith(("@rpath/", "/nix/store/"))], deps)
+        self.assertFalse([r for r in rpaths if not r.startswith(("@", *SYSTEM_PREFIXES))], rpaths)
+
+    def test_self_check_in_bundle(self) -> None:
+        proc = run(
+            [Ctx.app / "Contents" / "MacOS" / "ScryApp", "--self-check"],
+            env=clean_env(DYLD_PRINT_LIBRARIES="1"),
+            cwd=Ctx.work,
+        )
+        self.assertIn("self-check: passed", proc.stdout)
+        assert_bundled_loads(self, proc.stderr, "ScryApp --self-check")
+
+
+def verify_install(*args: str, env: dict[str, str] | None = None) -> tuple[int, dict, str]:
+    proc = run(
+        [Ctx.app / VERIFY_REL, "--app", Ctx.app, "--bundle-id", Ctx.bundle_id, "--json", *args],
+        env=env or clean_env(),
+        cwd=Ctx.work,
+        check=False,
+    )
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"verify-install.sh printed invalid JSON ({exc}):\n{proc.stdout}\n{proc.stderr}") from exc
+    return proc.returncode, doc, proc.stdout + proc.stderr
+
+
+def checks_by_name(doc: dict) -> dict[str, list[dict]]:
+    found: dict[str, list[dict]] = {}
+    for check in doc["checks"]:
+        found.setdefault(check["name"], []).append(check)
+    return found
+
+
+def failed(doc: dict) -> list[str]:
+    return [f"{c['name']}: {c['detail']}" for c in doc["checks"] if c["status"] == "fail"]
+
+
+def fake_scry_dir(name: str, adhoc_binary: bool) -> Path:
+    bindir = Ctx.work / name
+    if bindir.exists():
+        shutil.rmtree(bindir)
+    bindir.mkdir()
+    fake = bindir / "scry"
+    if adhoc_binary:
+        shutil.copyfile("/usr/bin/true", fake)
+        fake.chmod(0o755)
+        run([CODESIGN, "--force", "--sign", "-", fake])
+    else:
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+    return bindir
+
+
+class VerifyInstallTests(unittest.TestCase):
+    def adhoc_only(self) -> None:
+        if Ctx.identity != "-":
+            self.skipTest("bundle is Team-signed")
+
+    def test_adhoc_fails_closed_without_allow_adhoc(self) -> None:
+        self.adhoc_only()
+        rc, doc, out = verify_install()
+        self.assertEqual(rc, 1, out)
+        self.assertIs(doc["ok"], False)
+        self.assertEqual(doc["signature"]["mode"], "ad-hoc")
+        self.assertEqual([c["status"] for c in checks_by_name(doc)["signing-authority"]], ["fail"], out)
+        self.assertEqual([f for f in failed(doc) if not f.startswith("signing-authority")], [], out)
+        self.assertTrue(any("SCRY_CODESIGN_IDENTITY" in r for r in doc["recovery"]), doc["recovery"])
+
+    def test_adhoc_passes_with_allow_adhoc_and_reports_gap(self) -> None:
+        self.adhoc_only()
+        rc, doc, out = verify_install("--allow-adhoc")
+        self.assertEqual(rc, 0, out)
+        self.assertIs(doc["ok"], True)
+        auth = checks_by_name(doc)["signing-authority"]
+        self.assertEqual(auth[0]["status"], "gap")
+        self.assertIn(ADHOC_GAP, auth[0]["detail"])
+        names = checks_by_name(doc)
+        for rel, ident in (
+            ("Scry.app", Ctx.bundle_id),
+            ("Contents/MacOS/ScryApp", Ctx.bundle_id),
+            ("Contents/MacOS/scry", f"{Ctx.bundle_id}.scry"),
+            ("Contents/MacOS/scryd", f"{Ctx.bundle_id}.scryd"),
+            ("Contents/MacOS/scry-glassd", f"{Ctx.bundle_id}.scry-glassd"),
+            ("Contents/MacOS/scry-vmd", f"{Ctx.bundle_id}.scry-vmd"),
+            ("Contents/lib/libscry_probe.dylib", f"{Ctx.bundle_id}.libscry_probe"),
+        ):
+            with self.subTest(component=rel):
+                check = names[f"signature:{rel}"][0]
+                self.assertEqual(check["status"], "ok")
+                self.assertIn(f"identifier={ident} ", check["detail"])
+        self.assertEqual(names["entitlement:scry-vmd"][0]["status"], "ok")
+        self.assertEqual(names["version:scry"][0]["status"], "ok")
+        self.assertEqual(names["version:ScryApp"][0]["status"], "ok")
+        text = run([Ctx.app / VERIFY_REL, "--app", Ctx.app, "--bundle-id", Ctx.bundle_id, "--allow-adhoc"], env=clean_env())
+        self.assertIn(f"gap: signing-authority: {ADHOC_GAP}", text.stdout)
+        self.assertIn("verify-install: PASS", text.stdout)
+
+    def test_team_signed_passes(self) -> None:
+        if Ctx.identity == "-":
+            self.skipTest("bundle is ad-hoc")
+        rc, doc, out = verify_install("--allow-development-identity")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(doc["signature"]["mode"], "team")
+        self.assertRegex(doc["signature"]["team_id"], r"^[A-Z0-9]{10}$")
+        rc, doc, out = verify_install("--allow-development-identity", "--expected-team", "ZZZZZZZZZZ")
+        self.assertEqual(rc, 1, out)
+
+    def test_wrong_bundle_id_fails(self) -> None:
+        rc, doc, out = verify_install("--allow-adhoc", "--bundle-id", "com.example.other")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(any(f.startswith("bundle-id") for f in failed(doc)), out)
+        self.assertTrue(any(f.startswith("signature:Contents/MacOS/scry:") for f in failed(doc)), out)
+
+    def test_check_path_rejects_shadowing_scry(self) -> None:
+        for name, adhoc in (("shadow-script", False), ("shadow-adhoc", True)):
+            with self.subTest(shadow=name):
+                bindir = fake_scry_dir(name, adhoc)
+                path = f"{bindir}:{Ctx.app / 'Contents' / 'MacOS'}:/usr/bin:/bin:/usr/sbin:/sbin"
+                rc, doc, out = verify_install("--allow-adhoc", "--check-path", env=clean_env(PATH=path))
+                self.assertEqual(rc, 1, out)
+                check = checks_by_name(doc)["path"][0]
+                self.assertEqual(check["status"], "fail")
+                self.assertIn("shadows the signed bundle CLI", check["detail"])
+                self.assertIn(str(bindir / "scry"), check["detail"])
+                if adhoc:
+                    self.assertIn("ad-hoc signature", check["detail"])
+                self.assertTrue(any("ln -sfn" in r for r in doc["recovery"]), doc["recovery"])
+
+    def test_check_path_fails_when_scry_missing(self) -> None:
+        rc, doc, out = verify_install("--allow-adhoc", "--check-path", env=clean_env(PATH="/usr/bin:/bin:/usr/sbin:/sbin"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not on PATH", checks_by_name(doc)["path"][0]["detail"])
+
+    def test_check_path_accepts_bundle_scry_direct_and_symlink(self) -> None:
+        link_dir = Ctx.work / "path-link"
+        link_dir.mkdir(exist_ok=True)
+        link = link_dir / "scry"
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(Ctx.app / "Contents" / "MacOS" / "scry")
+        for label, first in (("direct", Ctx.app / "Contents" / "MacOS"), ("symlink", link_dir)):
+            with self.subTest(via=label):
+                path = f"{first}:/usr/bin:/bin:/usr/sbin:/sbin"
+                rc, doc, out = verify_install("--allow-adhoc", "--check-path", env=clean_env(PATH=path))
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(checks_by_name(doc)["path"][0]["status"], "ok")
+
+    def test_check_host_fails_closed_when_host_unreachable(self) -> None:
+        rc, doc, out = verify_install("--allow-adhoc", "--check-host", env=isolated_host_env())
+        self.assertEqual(rc, 1, out)
+        names = checks_by_name(doc)
+        for key in ("reachable", "installation_match", "version_compatible", "caller.transport_authorized",
+                    "readiness.permissions_ready", "readiness.availability_ready"):
+            with self.subTest(key=key):
+                self.assertEqual(names[f"host:{key}"][0]["status"], "fail")
+        self.assertEqual(names["host:fidelity"][0]["status"], "ok")
+        blockers = [c["detail"] for c in names.get("host:blocker", [])]
+        self.assertTrue(any("[HOST_NOT_RUNNING]" in b for b in blockers), blockers)
+        self.assertTrue(any("host start" in r for r in doc["recovery"]), doc["recovery"])
+
+
 class DoctorTests(unittest.TestCase):
     def doctor(self, exe: Path) -> tuple[dict, str]:
         cwd = Ctx.work / "doctor-cwd"
         cwd.mkdir(exist_ok=True)
-        proc = run(
-            [exe, "--json", "doctor", "--state-dir", Ctx.work / "doctor-state"],
-            env=clean_env(SCRY_DOCTOR_NO_FRAMEWORKS="1", DYLD_PRINT_LIBRARIES="1"),
-            cwd=cwd,
+        env = clean_env(
+            SCRY_DOCTOR_NO_FRAMEWORKS="1",
+            DYLD_PRINT_LIBRARIES="1",
+            SCRY_APP_BUNDLE="",
+            SCRY_DISABLE_DEFAULT_APP_DISCOVERY="1",
         )
+        proc = run([exe, "--json", "doctor", "--state-dir", Ctx.work / "doctor-state"], env=env, cwd=cwd)
         return json.loads(proc.stdout), proc.stderr
 
     def check_doctor(self, exe: Path, label: str) -> None:
@@ -409,6 +621,8 @@ class DoctorTests(unittest.TestCase):
                 self.assertIs(bins[name]["found"], True)
                 self.assertTrue(inside_app(bins[name]["path"]), f"{name} resolved to {bins[name]['path']}")
         self.assertEqual(doc["result"]["data"]["tcc"]["mode"], "skipped")
+        self.assertIs(doc["result"]["data"]["host_service"]["queried"], False)
+        self.assertEqual(doc["result"]["fidelity"]["verified"], [])
         assert_bundled_loads(self, dyld_log, f"scry doctor via {label}")
 
     def test_doctor_direct(self) -> None:
@@ -589,6 +803,19 @@ class PackageScriptTests(unittest.TestCase):
         self.assertIn(f"missing required artifact: {missing}", proc.stderr)
         self.assertEqual(sorted(p.name for p in out.iterdir()), [], "failed run left files behind")
 
+    def test_version_mismatch_fails_cleanly(self) -> None:
+        if "--skip-build" not in Ctx.package_args:
+            self.skipTest("version parity rejection is exercised with prebuilt artifacts")
+        out = Ctx.work / "dist-version"
+        proc = run(
+            [PACKAGE_SH, "--mode", "app", "--dist", out, *Ctx.package_args],
+            env={**package_env(), "SCRY_VERSION": "9.8.7"},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("expected 'scry 9.8.7'", proc.stderr)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [], "failed run left files behind")
+
     def test_app_rerun_is_idempotent(self) -> None:
         before = {p.name: file_digest(p) for p in Ctx.dist.iterdir() if p.is_file()}
         run([PACKAGE_SH, "--mode", "app", "--dist", Ctx.dist, *Ctx.package_args], env=package_env())
@@ -627,7 +854,12 @@ def make_stub_app(work: Path) -> tuple[Path, Path]:
     iconset = stub_dir / "AppIcon.iconset"
     iconset.mkdir(parents=True)
     src = stub_dir / "main.c"
-    src.write_text("int main(void) { return 0; }\n")
+    src.write_text(
+        "#include <stdio.h>\n#include <string.h>\n"
+        "int main(int argc, char **argv) {\n"
+        f'    if (argc == 2 && strcmp(argv[1], "--version") == 0) puts("{Ctx.version}");\n'
+        "    return 0;\n}\n"
+    )
     scry = ROOT / "build" / "scry"
     archs = sorted(archs_of(scry)) if scry.is_file() else [os.uname().machine]
     binary = stub_dir / "Scry"
@@ -728,7 +960,7 @@ def main() -> int:
             Ctx.gaps.append("ad-hoc signature; Developer ID signing, hardened runtime, and notarization not exercised")
         suite = unittest.TestSuite()
         loader = unittest.TestLoader()
-        for case in (InfoPlistTests, LayoutTests, SigningTests, MachOTests, DoctorTests, DmgTests, PkgTests, ChecksumTests, PackageScriptTests):
+        for case in (InfoPlistTests, LayoutTests, SigningTests, MachOTests, VersionTests, ScryAppTests, VerifyInstallTests, DoctorTests, DmgTests, PkgTests, ChecksumTests, PackageScriptTests):
             suite.addTests(loader.loadTestsFromTestCase(case))
         stream = sys.stderr if opts.verbose else io.StringIO()
         result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
