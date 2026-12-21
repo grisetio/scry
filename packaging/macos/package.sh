@@ -23,6 +23,7 @@ version=${SCRY_VERSION:-0.1.0}
 bundle_id=${SCRY_BUNDLE_ID:-io.griset.scry}
 identity=${SCRY_CODESIGN_IDENTITY:--}
 installer_identity=${SCRY_INSTALLER_IDENTITY:-}
+keychain=${SCRY_KEYCHAIN:-}
 app_bin=${SCRY_APP_BIN:-}
 app_icon=${SCRY_APP_ICON:-}
 dist=$root/dist
@@ -46,7 +47,7 @@ usage: package.sh [--mode app|all] [--skip-build] [--scry-app-bin PATH] [--app-i
   --verbose         stream every tool's output
 
 environment: SCRY_VERSION, SCRY_BUNDLE_ID, SCRY_CODESIGN_IDENTITY, SCRY_INSTALLER_IDENTITY,
-             SCRY_SKIP_BUILD, SCRY_APP_BIN, SCRY_APP_ICON
+             SCRY_KEYCHAIN, SCRY_SKIP_BUILD, SCRY_APP_BIN, SCRY_APP_ICON
 USAGE
 }
 
@@ -323,6 +324,9 @@ if [[ "$identity" == "-" ]]; then
     signature_label=ad-hoc
 else
     sign_flags+=(--options runtime --timestamp)
+    if [[ -n "$keychain" ]]; then
+        sign_flags+=(--keychain "$keychain")
+    fi
     signature_label="identity '$identity' (hardened runtime, timestamped)"
 fi
 
@@ -357,7 +361,11 @@ if [[ "$mode" == all ]]; then
     ln -s /Applications "$work/dmg/Applications"
     run "hdiutil create" "$HDIUTIL" create -volname Scry -srcfolder "$work/dmg" -ov -format UDZO -o "$work/$dmg_name"
     if [[ "$identity" != "-" ]]; then
-        run "codesign $dmg_name" "$CODESIGN" --force --sign "$identity" --timestamp "$work/$dmg_name"
+        dmg_sign_flags=(--force --sign "$identity" --timestamp)
+        if [[ -n "$keychain" ]]; then
+            dmg_sign_flags+=(--keychain "$keychain")
+        fi
+        run "codesign $dmg_name" "$CODESIGN" "${dmg_sign_flags[@]}" "$work/$dmg_name"
     fi
     run "hdiutil verify" "$HDIUTIL" verify "$work/$dmg_name"
 
@@ -385,6 +393,9 @@ if [[ "$mode" == all ]]; then
     product_flags=(--distribution "$pkg_work/distribution.xml" --package-path "$pkg_work/components")
     if [[ -n "$installer_identity" ]]; then
         product_flags+=(--sign "$installer_identity" --timestamp)
+        if [[ -n "$keychain" ]]; then
+            product_flags+=(--keychain "$keychain")
+        fi
     fi
     run "productbuild" "$PRODUCTBUILD" "${product_flags[@]}" "$work/$pkg_name"
     if [[ -n "$installer_identity" ]]; then

@@ -22,6 +22,7 @@ Pass `VERBOSE=1` for full tool output, `DIST=/path` for another output directory
 | `SCRY_BUNDLE_ID` | `io.griset.scry` | `CFBundleIdentifier`; pkg ids are `<id>.app` and `<id>.cli` |
 | `SCRY_CODESIGN_IDENTITY` | `-` (ad-hoc) | Any other value signs with that identity plus `--options runtime --timestamp` |
 | `SCRY_INSTALLER_IDENTITY` | unset | Signs the product archive with `productbuild --sign ... --timestamp` |
+| `SCRY_KEYCHAIN` | unset | Dedicated keychain passed as `--keychain` to `codesign` and `productbuild` |
 | `SCRY_SKIP_BUILD` | `0` | `1` is the same as `--skip-build` |
 | `SCRY_APP_BIN`, `SCRY_APP_ICON` | `apps/ScryApp/build/Scry`, `apps/ScryApp/build/AppIcon.icns` | GUI executable and icon |
 
