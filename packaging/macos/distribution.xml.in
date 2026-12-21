@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Scry @VERSION@</title>
+    <options customize="allow" require-scripts="false" hostArchitectures="@HOST_ARCHS@" rootVolumeOnly="true"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="@MIN_OS@"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="@BUNDLE_ID@.app"/>
+        <line choice="@BUNDLE_ID@.cli"/>
+    </choices-outline>
+    <choice id="@BUNDLE_ID@.app" title="Scry.app" description="Installs Scry.app into /Applications." visible="true" enabled="false" selected="true">
+        <pkg-ref id="@BUNDLE_ID@.app"/>
+    </choice>
+    <choice id="@BUNDLE_ID@.cli" title="Command-line link" description="Links /usr/local/bin/scry to /Applications/Scry.app/Contents/MacOS/scry." visible="true" start_selected="true">
+        <pkg-ref id="@BUNDLE_ID@.cli"/>
+    </choice>
+    <pkg-ref id="@BUNDLE_ID@.app" version="@VERSION@" onConclusion="none">#@APP_PKG@</pkg-ref>
+    <pkg-ref id="@BUNDLE_ID@.cli" version="@VERSION@" onConclusion="none">#@CLI_PKG@</pkg-ref>
+</installer-gui-script>

@@ -172,6 +172,48 @@ test-integration *args:
     fi
     exec "$root/tests/integration/run.sh" ${@+"$@"}
 
+[doc("Build the SwiftUI TCC onboarding companion app and AppIcon")]
+[positional-arguments]
+app *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root='{{justfile_directory()}}'
+    make -C "$root/apps/ScryApp" all ARGS="$*"
+
+[doc("Run SwiftUI companion app tests (--doctors, --ui, --verbose)")]
+[positional-arguments]
+test-app *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root='{{justfile_directory()}}'
+    run_ui=0
+    forward=()
+    for arg in "$@"; do
+        case "$arg" in
+            --ui) run_ui=1 ;;
+            *) forward+=("$arg") ;;
+        esac
+    done
+    if [[ "$run_ui" -eq 1 ]]; then
+        make -C "$root/apps/ScryApp" test-ui ARGS="${forward[*]-}"
+    else
+        make -C "$root/apps/ScryApp" test ARGS="${forward[*]-}"
+    fi
+
+[doc("Package Scry.app, .dmg, and .pkg under dist/")]
+[positional-arguments]
+package-macos *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec '{{justfile_directory()}}/packaging/macos/package.sh' --mode all --dist '{{justfile_directory()}}/dist' ${@+"$@"}
+
+[doc("Run macOS packaging verification suite")]
+[positional-arguments]
+test-packaging *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec '{{justfile_directory()}}/tests/packaging/run.sh' ${@+"$@"}
+
 [doc("Run all pure Tier 1 test suites")]
 [positional-arguments]
 test *args:

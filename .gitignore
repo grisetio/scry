@@ -3,6 +3,7 @@
 .work/
 .scry/
 build/
+dist/
 result
 result-*
 *.o
