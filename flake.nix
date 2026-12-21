@@ -200,6 +200,8 @@
           install -m 0755 "${scryd}/bin/scryd" "$out/bin/scryd"
           install -m 0755 "${scry_glass}/bin/scry-glassd" "$out/bin/scry-glassd"
           install -m 0755 "${scry_vm}/bin/scry-vmd" "$out/bin/scry-vmd"
+          mkdir -p "$out/share/scry/skills/scry"
+          install -m 0644 "${self}/skills/scry/SKILL.md" "$out/share/scry/skills/scry/SKILL.md"
         '';
       };
     in {

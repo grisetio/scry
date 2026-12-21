@@ -37,7 +37,11 @@ Global flags work before or after the subcommand (before `--` for target argumen
 - `--socket PATH`: override the daemon Unix socket path.
 - `--verbose`: print untruncated receipt body lines.
 
-Every human receipt has line 1 (`OK|FAIL <summary> · <duration_us>us · action #<id> · gen <gen>`), up to 35 body lines (deltas, `truth!=cache` warnings, findings, command data), and a 3-line Fidelity Ledger footer (`stamp`, `verified=[...]`, `unverified=[...]`). Check local host readiness anytime with `scry doctor`.
+Every human receipt has line 1 (`OK|FAIL <summary> · <duration_us>us · action #<id> · gen <gen>`), up to 35 body lines (deltas, `truth!=cache` warnings, findings, command data), and a 3-line Fidelity Ledger footer (`stamp`, `verified=[...]`, `unverified=[...]`).
+
+### Host Readiness and Permissions
+
+Check local host readiness anytime with `scry doctor` (or `scry --json doctor`). `stage=layout` needs zero TCC permissions. For `stage=glass --host local` (live ScreenCaptureKit scanout and `CGEventPost` HID routing), macOS requires Screen Recording and Accessibility permissions; open `Scry.app` for guided permission onboarding and live doctor verification, or use `stage=glass --host vm` when a disposable macOS VM image is configured.
 
 ## Hybrid Addressing and Race Safety
 
