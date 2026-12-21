@@ -1,0 +1,51 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-clean
+scry see -i
+scry zoom id:cal.divider.hairline --scale 8 --grid
+scry measure id:cal.divider.hairline
+scry measure id:cal.action.primary id:cal.action.secondary
+scry zoom id:cal.action.secondary --scale 4 --grid
+scry click id:cal.action.secondary
+scry zoom id:cal.contrast.label --scale 4
+scry measure id:cal.contrast.label id:cal.contrast.banner
+scry zoom id:cal.descender.label --scale 8 --grid
+scry measure id:cal.descender.label id:cal.descender.container
+scry click id:cal.action.primary --film
+scry film last
+scry see id:cal.flash.surface --diff
+scry trace last --filter stalls,ca,layout
+scry click id:cal.action.primary
+scry click id:cal.action.undo
+scry see id:cal.input.value --diff
+scry click id:cal.action.redo
+scry see id:cal.input.value --diff
+scry click id:cal.status.toggle
+scry see id:cal.status.indicator --diff
+scry zoom id:cal.status.indicator --scale 4
+scry click id:cal.action.poll
+scry click id:cal.action.poll
+scry click id:cal.action.poll
+scry hover id:cal.poll.row.0 --until tooltip --hold 1500
+scry see id:cal.poll.list --diff
+scry trace last --filter ipc,world,layout
+scry world hold state.apply --as slow1
+scry click id:cal.action.async_slow
+scry click id:cal.action.async_fast
+scry world release slow1
+scry see --diff
+scry zoom id:cal.async.status --scale 4
+scry trace last
+scry down id:cal.action.primary
+scry click id:cal.action.modal
+scry clock step +300ms
+scry modal accept
+scry up --same-position
+scry see --diff
+scry trace last
+scry click id:cal.swiftui.increment
+scry click id:cal.swiftui.toggle
+scry see id:cal.swiftui.host --diff
+scry matrix --axes appearance,contrast,scale,motion,rtl
+scry sweep --axes visual,strings,interactions,races,keyboard,scroll,resize,leaks,energy,sanitizers --budget 60s
+scry why last
+scry verdict
+scry close

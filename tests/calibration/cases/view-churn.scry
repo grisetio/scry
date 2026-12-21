@@ -1,0 +1,10 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-view-churn
+scry see -i
+scry click id:cal.action.poll
+scry hover id:cal.poll.row.0 --until tooltip --hold 1500
+scry see id:cal.poll.list --diff
+scry film last
+scry trace last --filter layout,ca
+scry why last
+scry verdict
+scry close

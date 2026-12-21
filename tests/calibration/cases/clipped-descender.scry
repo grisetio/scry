@@ -1,0 +1,7 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-clipped-descender
+scry see -i
+scry zoom id:cal.descender.label --scale 8 --grid
+scry measure id:cal.descender.label id:cal.descender.container
+scry matrix --axes scale,rtl
+scry verdict
+scry close

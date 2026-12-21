@@ -1,0 +1,11 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-view-leak
+scry see -i
+scry click id:cal.action.poll
+scry click id:cal.action.poll
+scry click id:cal.action.poll
+scry see id:cal.poll.list --diff
+scry sweep --axes leaks --budget 30s
+scry trace last --filter world,layout
+scry why last
+scry verdict
+scry close

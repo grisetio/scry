@@ -1,0 +1,7 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-sibling-overlap
+scry see -i
+scry measure id:cal.action.primary id:cal.action.secondary
+scry zoom id:cal.action.secondary --scale 4 --grid
+scry sweep --axes visual,interactions --budget 20s
+scry verdict
+scry close

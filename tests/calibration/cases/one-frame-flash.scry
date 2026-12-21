@@ -1,0 +1,9 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-one-frame-flash
+scry see -i
+scry click id:cal.action.primary --film
+scry film last
+scry see id:cal.flash.surface --diff
+scry trace last --filter ca,layout
+scry why last
+scry verdict
+scry close

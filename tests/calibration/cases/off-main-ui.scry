@@ -1,0 +1,9 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-off-main-ui
+scry see -i
+scry click id:cal.action.poll
+scry see id:cal.poll.list --diff
+scry trace last --filter ipc,world,layout
+scry why last
+scry sweep --axes sanitizers --budget 30s
+scry verdict
+scry close

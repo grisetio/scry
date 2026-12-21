@@ -1,0 +1,12 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-stale-async-reply
+scry see -i
+scry world hold state.apply --as slow1
+scry click id:cal.action.async_slow
+scry click id:cal.action.async_fast
+scry world release slow1
+scry see --diff
+scry zoom id:cal.async.status --scale 4
+scry trace last
+scry why last
+scry verdict
+scry close
