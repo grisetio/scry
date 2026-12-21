@@ -45,6 +45,39 @@ static void flash_tiles(ScryTestCtx *ctx) {
     SCRY_CHECK(ctx, !scry_temporal_detect_flash(&b, &a, &a, &cfg, &r, NULL));
 }
 
+static void fill_rgb(uint8_t *pixels, size_t count, uint8_t r, uint8_t g, uint8_t b) {
+    for (size_t i = 0; i < count; ++i) {
+        pixels[4 * i] = r;
+        pixels[4 * i + 1] = g;
+        pixels[4 * i + 2] = b;
+        pixels[4 * i + 3] = 255;
+    }
+}
+
+static void flash_requires_recurrence(ScryTestCtx *ctx) {
+    enum { W = 32, H = 32, N = W * H };
+    static uint8_t black[4 * N], gray[4 * N], white[4 * N], teal[4 * N];
+    fill_rgb(black, N, 0, 0, 0);
+    fill_rgb(gray, N, 128, 128, 128);
+    fill_rgb(white, N, 255, 255, 255);
+    fill_rgb(teal, N, 0, 128, 128);
+    ScryFrameView k = view(black, W, H, 4 * W), g = view(gray, W, H, 4 * W);
+    ScryFrameView w = view(white, W, H, 4 * W), t = view(teal, W, H, 4 * W);
+    ScryFlashConfig cfg = scry_flash_default_config();
+    ScryFlashResult r;
+    ScryFinding f;
+    SCRY_CHECK(ctx, scry_temporal_detect_flash(&k, &g, &w, &cfg, &r, &f));
+    SCRY_CHECK(ctx, !r.detected && r.affected_tiles == 0 && f.code == SCRY_DEFECT_NONE);
+    SCRY_CHECK(ctx, r.max_impulse > cfg.threshold_luma);
+    SCRY_CHECK(ctx, scry_temporal_detect_flash(&w, &g, &k, &cfg, &r, &f));
+    SCRY_CHECK(ctx, !r.detected && f.code == SCRY_DEFECT_NONE);
+    SCRY_CHECK(ctx, scry_temporal_detect_flash(&t, &w, &t, &cfg, &r, &f));
+    SCRY_CHECK(ctx, r.detected && r.affected_tiles == 4 && f.code == SCRY_DEFECT_TRANSIENT_FLASH);
+    SCRY_CHECK(ctx, f.measured_value >= cfg.threshold_luma && f.region_pt.w == 8 && f.region_pt.h == 8);
+    SCRY_CHECK(ctx, scry_temporal_detect_flash(&g, &w, &t, &cfg, &r, &f));
+    SCRY_CHECK(ctx, r.detected && f.code == SCRY_DEFECT_TRANSIENT_FLASH);
+}
+
 static double texel(int x, int y) {
     uint32_t key = (uint32_t)x * 0x9e3779b9u + (uint32_t)y * 0x85ebca6bu;
     key = (key ^ (key >> 16)) * 0x7feb352du;
@@ -225,6 +258,7 @@ static void presentation_gaps(ScryTestCtx *ctx) {
 
 void scry_run_temporal_dsp_tests(ScryTestCtx *ctx) {
     SCRY_RUN_TEST(ctx, flash_tiles);
+    SCRY_RUN_TEST(ctx, flash_requires_recurrence);
     SCRY_RUN_TEST(ctx, phase_shifts);
     SCRY_RUN_TEST(ctx, motion_smooth);
     SCRY_RUN_TEST(ctx, motion_anomalies);

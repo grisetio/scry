@@ -21,6 +21,7 @@ int scry_world_start(ScryWorld *world);
 void scry_world_stop(ScryWorld *world);
 
 void scry_world_set_event_callback(ScryWorld *world, ScryWorldEventFn fn, void *ctx);
+void scry_world_set_home(ScryWorld *world, const char *home);
 
 int scry_world_add_unix_endpoint(
     ScryWorld *world,

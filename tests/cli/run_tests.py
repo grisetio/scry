@@ -209,7 +209,8 @@ class Env:
         self.runner.receipts_checked += 1
 
     def open(self, *extra: str, args: tuple[str, ...] = (), expect: int | None = 0) -> Result:
-        res = self.js("open", self.mock, *extra, "--", "--ctl", str(self.ctl), *args, expect=expect)
+        dylib = () if "--probe-dylib" in extra else ("--probe-dylib", "none")
+        res = self.js("open", self.mock, *dylib, *extra, "--", "--ctl", str(self.ctl), *args, expect=expect)
         pid = res.data.get("pid") or 0
         if pid:
             self.extra_pids.add(pid)
@@ -479,7 +480,7 @@ def t_home(env: Env) -> None:
     marker = Path(report["marker"])
     check(marker.parent == Path(fixed) and marker.read_text() == f"pid={pid}\n", "marker not written in isolated home")
     check(oct(os.stat(fixed).st_mode & 0o777) == "0o700", "isolated home is not private")
-    check(report["env"]["SCRY_SANDBOX_MODE"] == "deny-default", "default sandbox mode is not deny-default")
+    check(report["env"]["SCRY_SANDBOX_MODE"] == "deny", "default sandbox mode is not translated to deny")
     check(report["env"]["DYLD_INSERT_LIBRARIES"] is None, "DYLD_INSERT_LIBRARIES set without a probe dylib")
     env.js("close")
     env.wait_for(lambda: not pid_alive(pid), 3, "target exit after close")
@@ -857,7 +858,7 @@ def t_clock(env: Env) -> None:
     check(fire.data["clock"]["virtual_ns"] >= before + 200_000_000, "virtual time did not jump to the deadline")
     check(env.wait_result("B", 2)["reply"]["result"] == "running", "fired reply")
     clock_ops = [o["params"].get("action") for o in env.ops() if o["op"] == "clock"]
-    check(clock_ops == ["freeze", "step", "fire_next_timer"], f"probe clock ops {clock_ops}")
+    check(clock_ops == ["freeze", "step", "fire-next-timer"], f"probe clock ops {clock_ops}")
     resumed = env.scry("clock", "resume")
     check("time=wall" in resumed.lines[-3], "resumed clock still stamped virtual")
     check(env.js("world", "show").data["clock"]["frozen"] is False, "clock not resumed")
@@ -1233,7 +1234,7 @@ def t_reload_history_and_failure_preserve(env: Env) -> None:
         f"#!/bin/sh\nif [ -f '{flag}' ]; then echo 'BOOTFAIL' >&2; exit 42; fi\nexec '{env.mock}' \"$@\"\n"
     )
     wrapper.chmod(0o755)
-    env.js("open", str(wrapper), "--", "--ctl", str(env.ctl))
+    env.js("open", str(wrapper), "--probe-dylib", "none", "--", "--ctl", str(env.ctl))
     env.js("see")
     denied = env.js("click", "@e8", expect=1)
     check(any(f["code"] == "DENIED_EFFECT" for f in denied.findings), "expected DENIED_EFFECT")
@@ -1306,6 +1307,199 @@ def t_clock_order_and_head(env: Env) -> None:
     show = env.js("world", "show").data
     diffs = show.get("truth_vs_cache", {}).get("discrepancies", [])
     check(any(d.get("key") == "/service/status" for d in diffs), f"HEAD wrongly cleared stale diff: {diffs}")
+
+
+@test("click_without_any_effect_reports_no_effect")
+def t_no_effect(env: Env) -> None:
+    env.open()
+    env.js("see")
+    quiet = env.js("click", "@e2", expect=1)
+    none = [f for f in quiet.findings if f["code"] == "NO_EFFECT"]
+    check(none and none[0]["target_id"] == "status" and none[0]["severity"] == "fail", f"no effect {quiet.findings}")
+    check(none[0]["source_loc"] == "Controls.m:57", f"no effect source {none[0]}")
+    busy = env.js("click", "@e1")
+    check("NO_EFFECT" not in busy.codes(), f"effective click flagged: {busy.codes()}")
+    toggled = env.js("click", "@e3")
+    check("NO_EFFECT" not in toggled.codes(), f"title mutation flagged: {toggled.codes()}")
+    fetch = env.js("click", "@e4")
+    check("NO_EFFECT" not in fetch.codes(), f"world rpc flagged: {fetch.codes()}")
+
+
+@test("identifier_and_locator_addressing_for_all_verbs")
+def t_id_addressing(env: Env) -> None:
+    opened = env.open()
+    pid = opened.data["pid"]
+    env.js("see")
+    one = env.js("see", "id:status")
+    check([e["ref"] for e in one.data["elements"]] == ["@e2"], f"see id: {one.data['elements']}")
+    res = env.js("click", "id:stop")
+    check(res.result["summary"] == "click @e1 (Stop)", f"summary {res.result['summary']}")
+    clicks = [o for o in env.ops(pid) if o["op"] == "click"]
+    check(len(clicks) == 1 and clicks[0]["params"]["ref"] == "@e1", f"id: not resolved to a ref: {clicks}")
+    m = env.js("measure", "id:stop", "id:status")
+    check(m.data["frame"]["x"] == 10 and m.data["frame2"]["x"] == 102 and m.data["gap_x"] == 12, f"measure {m.data}")
+    loc = env.js("click", "role=AXButton;id=toggle;title=Toggle;ivar=toggleButton")
+    check(loc.result["summary"] == "click @e3 (Toggle)", f"locator click {loc.result['summary']}")
+    missing = env.js("click", "id:nope", expect=1)
+    check(missing.error_code == "STALE_TARGET", f"missing id error {missing.error_code}")
+    kept = env.work / "ids.scry"
+    env.js("keep", "ids", "--out", str(kept))
+    steps = json.loads(kept.read_text())["steps"]
+    check(steps and steps[0].get("locator") == "id:stop", f"journal lost the id locator: {steps}")
+
+
+@test("open_env_merge_reserved_keys_and_scry_session_default")
+def t_env_session(env: Env) -> None:
+    opened = env.open("--env", "SCRY_MOCK_EXTRA=hello world")
+    report = env.env_report(opened.data["pid"])
+    check(report["env"]["SCRY_MOCK_EXTRA"] == "hello world", f"--env not merged: {report['env']}")
+    evidence = report["env"]["SCRY_PROBE_EVIDENCE_DIR"]
+    check(evidence and os.path.isdir(evidence), f"evidence dir missing: {evidence}")
+    check(oct(os.stat(evidence).st_mode & 0o777) == "0o700", "evidence dir is not private")
+    check(Path(evidence).parent == Path(os.path.realpath(env.state / "sessions" / "default")), "evidence location")
+    for key in ("HOME", "DYLD_INSERT_LIBRARIES", "SCRY_SANDBOX_MODE", "SCRY_PROBE_EVIDENCE_DIR"):
+        bad = env.js("--session", "other", "open", env.mock, "--probe-dylib", "none", "--env", f"{key}=/tmp/x",
+                     "--", "--ctl", str(env.ctl), expect=1)
+        check(bad.error_code == "RESERVED_ENV", f"{key} override accepted: {bad.error_code}")
+    check(len(env.env_reports()) == 1, "a reserved-env open spawned a target")
+    saved = dict(env.env)
+    try:
+        env.env["SCRY_SESSION"] = "default"
+        check(env.js("status").data.get("running") is True, "SCRY_SESSION=default did not reach the session")
+        env.env["SCRY_SESSION"] = "elsewhere"
+        st = env.js("status")
+        check(st.result["session"] == "elsewhere" and st.data.get("running") is False, f"session {st.result}")
+        check(env.js("--session", "default", "status").data.get("running") is True, "--session lost priority")
+    finally:
+        env.env.clear()
+        env.env.update(saved)
+
+
+@test("default_probe_dylib_resolution_fails_closed")
+def t_default_dylib(env: Env) -> None:
+    env.env["SCRY_PROBE_DYLIB"] = str(env.root / "absent" / "libscry_probe.dylib")
+    try:
+        res = env.js("open", env.mock, "--", "--ctl", str(env.ctl), expect=1)
+        check(res.error_code == "PROBE_DYLIB_MISSING", f"missing env dylib accepted: {res.error_code}")
+        env.env["SCRY_PROBE_DYLIB"] = "none"
+        res = env.js("open", env.mock, "--", "--ctl", str(env.ctl))
+        report = env.env_report(res.data["pid"])
+        check(report["env"]["DYLD_INSERT_LIBRARIES"] is None, "SCRY_PROBE_DYLIB=none still injected")
+    finally:
+        env.env.pop("SCRY_PROBE_DYLIB", None)
+
+
+@test("world_unix_reply_omits_unused_member")
+def t_world_reply_shape(env: Env) -> None:
+    env.open()
+    env.ctl_cmd({"op": "rpc", "name": "ok", "method": "get", "params": {"path": "service.status"}})
+    ok = env.wait_result("ok")["reply"]
+    check("result" in ok and "error" not in ok, f"ok reply carries error: {ok}")
+    env.js("world", "rule", "get", "--error", '{"code":-32001,"message":"boom"}', "--once")
+    env.ctl_cmd({"op": "rpc", "name": "bad", "method": "get", "params": {"path": "service.status"}})
+    bad = env.wait_result("bad")["reply"]
+    check("error" in bad and "result" not in bad, f"error reply carries result: {bad}")
+
+
+@test("pixel_oracles_contrast_zoom_film_and_flash")
+def t_pixels(env: Env) -> None:
+    opened = env.open(args=("--pixels",))
+    initial = opened.data.get("initial_frame") or {}
+    check(initial.get("format") == "rgba" and "/evidence/" in initial.get("path", ""), f"initial frame {initial}")
+    check("LOW_CONTRAST" not in opened.codes(), f"dark ink flagged: {opened.codes()}")
+    check("layer_pixels" in opened.result["fidelity"]["verified"], "decoded capture did not verify LAYER_PIXELS")
+    env.ctl_cmd({"op": "set", "ref": "@e2", "ink": "#c8c8c8"})
+    look = env.js("look", expect=1)
+    low = [f for f in look.findings if f["code"] == "LOW_CONTRAST"]
+    check(low and low[0]["target_id"] == "status" and low[0]["severity"] == "fail", f"contrast {look.findings}")
+    check(low[0]["measured_value"] < 4.5, f"contrast ratio {low[0]}")
+    zoom = env.js("zoom", "id:status", "--scale", "4", "--grid")
+    check(zoom.data["composed_by_core"] is True and os.path.exists(zoom.data["frame"]["path"]), f"zoom {zoom.data}")
+    env.ctl_cmd({"op": "set", "ref": "@e2", "ink": "#202020"})
+    env.js("see")
+    flash = env.js("click", "@e5", "--film", expect=1)
+    frames = flash.data.get("frames", [])
+    check(len(frames) == 3, f"film frames {frames}")
+    hit = [f for f in flash.findings if f["code"] == "TRANSIENT_FLASH"]
+    check(hit and hit[0]["target_id"] == "status", f"flash findings {flash.findings}")
+    strip = env.js("film", "last")
+    check(strip.data["runs"] == [1, 1, 1] and os.path.exists(strip.data["path"]), f"film {strip.data}")
+    calm = env.js("click", "@e1", "--film")
+    check("TRANSIENT_FLASH" not in calm.codes(), f"steady film flagged: {calm.codes()}")
+
+
+def held_reply_scenario(env: Env, late: str) -> Result:
+    env.open()
+    env.js("see")
+    env.js("world", "hold", "get", "--as", "slow")
+    env.ctl_cmd({"op": "rpc", "name": "slow", "method": "get", "params": {"path": "service.status"},
+                 "apply": {"ref": "@e2", "value": late}})
+
+    def parked() -> bool:
+        holds = env.js("world", "show").data.get("holds") or []
+        return bool(holds) and holds[0].get("pending", 0) >= 1
+
+    env.wait_for(parked, 5, "slow request parked on the hold")
+    env.ctl_cmd({"op": "rpc", "name": "fast", "method": "get", "params": {"path": "service.status"},
+                 "apply": {"ref": "@e2", "value": "Async seq=2 value=fast-2"}})
+    fast = env.wait_result("fast")
+    check(fast["elapsed_ms"] < 500 and fast["reply"].get("result") == "running", f"second request held: {fast}")
+    env.wait_for(lambda: status_value(env) == "Async seq=2 value=fast-2", 3, "fast reply applied")
+    return env.js("world", "release", "slow", expect=None)
+
+
+@test("stale_async_reply_after_release_reports_state_reversal")
+def t_state_reversal(env: Env) -> None:
+    rel = held_reply_scenario(env, "Async seq=1 value=slow-1")
+    rev = [f for f in rel.findings if f["code"] == "STATE_REVERSAL"]
+    check(rel.doc["ok"] is True and rev and rev[0]["target_id"] == "status", f"release findings {rel.findings}")
+    check(rev[0]["action_id"] == rel.result["action_id"] and rev[0]["severity"] == "fail", f"reversal {rev[0]}")
+    check(any(d.get("field") == "value" and d.get("after") == "Async seq=1 value=slow-1" for d in rel.result["deltas"]),
+          f"release did not observe the late reply: {rel.result['deltas']}")
+
+
+@test("newer_async_reply_after_release_is_not_a_reversal")
+def t_no_reversal(env: Env) -> None:
+    rel = held_reply_scenario(env, "Async seq=3 value=slow-3")
+    check("STATE_REVERSAL" not in rel.codes(), f"monotonic update flagged: {rel.findings}")
+    check(any(d.get("after") == "Async seq=3 value=slow-3" for d in rel.result["deltas"]), f"{rel.result['deltas']}")
+
+
+@test("sweep_reports_observed_axes_gaps_and_leaks")
+def t_sweep(env: Env) -> None:
+    env.open(args=("--pixels",))
+    partial = env.js("sweep", "--axes", "visual,strings,leaks", "--budget", "10s", expect=1)
+    check(partial.error_code == "SWEEP_INCOMPLETE", f"unchecked axis accepted: {partial.error_code}")
+    check(set(partial.data["observed"]) == {"visual", "strings"}, f"observed {partial.data['observed']}")
+    check(partial.data["unverified"] == ["leaks"], f"gaps {partial.data['unverified']}")
+    check("UNLABELED_INK" not in partial.codes(), f"labelled ink flagged: {partial.codes()}")
+    env.js("close")
+    env.open(args=("--leak",))
+    env.js("see")
+    poll = env.js("click", "@e1")
+    leaks = env.js("sweep", "--axes", "leaks", "--budget", "10s", expect=1)
+    found = [f for f in leaks.findings if f["code"] == "RESOURCE_LEAK"]
+    check(found and found[0]["target_id"] == "status", f"leak findings {leaks.findings}")
+    check(found[0]["action_id"] == poll.result["action_id"], "leak not attributed to the last mutation")
+    check(leaks.data["observed"]["leaks"]["samples"] >= 7, f"samples {leaks.data['observed']}")
+
+
+@test("repro_shrinks_the_prefix_with_ddmin")
+def t_repro_shrink(env: Env) -> None:
+    env.open()
+    env.js("see")
+    env.js("click", "@e1")
+    env.js("click", "@e3")
+    quiet = env.js("click", "@e2", expect=1)
+    fid = [f for f in quiet.findings if f["code"] == "NO_EFFECT"][0]["id"]
+    rep = env.js("repro", str(fid), expect=None)
+    check(rep.data["reproduced"] is True, f"repro failed: {rep.error_code} {rep.data}")
+    shrink = rep.data["shrink"]
+    check(shrink["initial_steps"] == 3 and shrink["minimal_steps"] == 1 and shrink["reproduced"], f"shrink {shrink}")
+    minimal = rep.data["minimal_steps"]
+    check(len(minimal) == 1 and minimal[0]["cmd"] == "click" and "id=status" in minimal[0]["locator"], f"{minimal}")
+    plain = env.js("repro", str(fid), "--no-shrink", expect=None)
+    check("shrink" not in plain.data and plain.data["reproduced"] is True, f"--no-shrink {plain.data}")
 
 
 class Runner:

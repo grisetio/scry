@@ -34,6 +34,7 @@ typedef struct {
     double x, y, w, h;
     bool enabled;
     bool visible;
+    uint8_t ink[3];
 } Elem;
 
 static Elem elems[MAX_ELEMS];
@@ -53,7 +54,12 @@ static bool pointer_down;
 static double pointer_x, pointer_y;
 static char pointer_ref[16];
 static unsigned long long last_action_id;
+static bool pixels;
+static bool leak;
+static unsigned metric_calls;
 static pthread_mutex_t file_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t apply_mu = PTHREAD_MUTEX_INITIALIZER;
+static json_t *pending_applies;
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -124,25 +130,26 @@ static Elem *add_elem(const char *role, const char *title, const char *ident, co
     e->h = h;
     e->enabled = true;
     e->visible = true;
+    e->ink[0] = e->ink[1] = e->ink[2] = 0x20;
     elem_count++;
     return e;
 }
 
 static void build_ui(int extra) {
     add_elem("AXButton", "Stop", "stop", "stopButton", "Controls.m:42", 10, 20, 80, 24);
-    Elem *status = add_elem("AXStaticText", "Status", "status", "statusLabel", "Controls.m:57", 100, 20, 160, 24);
+    Elem *status = add_elem("AXStaticText", "Status", "status", "statusLabel", "Controls.m:57", 102, 20, 160, 24);
     snprintf(status->value, sizeof(status->value), "idle");
     add_elem("AXButton", "Toggle", "toggle", "toggleButton", "Controls.m:63", 10, 60, 80, 24);
-    add_elem("AXButton", "Fetch", "fetch", "fetchButton", "Network.m:18", 100, 60, 80, 24);
-    add_elem("AXButton", "Animate", "animate", "animateButton", "Motion.m:31", 190, 60, 80, 24);
+    add_elem("AXButton", "Fetch", "fetch", "fetchButton", "Network.m:18", 102, 60, 80, 24);
+    add_elem("AXButton", "Animate", "animate", "animateButton", "Motion.m:31", 194, 60, 80, 24);
     add_elem("AXButton", "Crash", "crash", "crashButton", "Crash.m:9", 10, 100, 80, 24);
-    add_elem("AXButton", "Exit", "exit", "exitButton", "Crash.m:21", 100, 100, 80, 24);
-    add_elem("AXButton", "Share", "share", "shareButton", "Share.m:12", 190, 100, 80, 24);
+    add_elem("AXButton", "Exit", "exit", "exitButton", "Crash.m:21", 102, 100, 80, 24);
+    add_elem("AXButton", "Share", "share", "shareButton", "Share.m:12", 194, 100, 80, 24);
     for (int i = 0; i < extra; i++) {
         char title[32], ident[32];
         snprintf(title, sizeof(title), "Row %d", i + 1);
         snprintf(ident, sizeof(ident), "row-%d", i + 1);
-        add_elem("AXStaticText", title, ident, "", "Rows.m:7", 300, 20 + i * 20.0, 200, 18);
+        add_elem("AXStaticText", title, ident, "", "Rows.m:7", 302, 20 + i * 20.0, 200, 16);
     }
 }
 
@@ -183,6 +190,7 @@ static json_t *elem_json(const Elem *e) {
     if (e->ivar[0]) json_object_set_new(v, "owning_ivar", json_string(e->ivar));
     if (e->loc[0]) json_object_set_new(v, "source_loc", json_string(e->loc));
     if (e->value[0]) json_object_set_new(v, "value", json_string(e->value));
+    if (strcmp(e->role, "AXStaticText") == 0) json_object_set_new(v, "is_text", json_true());
     return v;
 }
 
@@ -401,6 +409,13 @@ static void *async_request(void *arg) {
         const char *method = json_string_value(json_object_get(cmd, "method"));
         result = rpc_call(method ? method : "get", json_object_get(cmd, "params"), timeout);
     }
+    json_t *apply = json_object_get(cmd, "apply");
+    if (json_is_object(apply)) {
+        pthread_mutex_lock(&apply_mu);
+        if (!pending_applies) pending_applies = json_array();
+        json_array_append(pending_applies, apply);
+        pthread_mutex_unlock(&apply_mu);
+    }
     json_object_set_new(result, "name", json_string(name ? name : "anon"));
     json_object_set_new(result, "started_ns", json_integer((json_int_t)started));
     json_object_set_new(result, "finished_ns", json_integer((json_int_t)now_ns()));
@@ -479,6 +494,78 @@ static json_t *activate(Elem *target, unsigned long long action_id) {
     return json_pack("{s:s}", "hit", target->ref);
 }
 
+
+#define SCALE 2
+
+static void canvas_size(uint32_t *w, uint32_t *h) {
+    double right = 0, bottom = 0;
+    for (size_t i = 0; i < elem_count; i++) {
+        if (elems[i].x + elems[i].w > right) right = elems[i].x + elems[i].w;
+        if (elems[i].y + elems[i].h > bottom) bottom = elems[i].y + elems[i].h;
+    }
+    *w = (uint32_t)(right + 8) * SCALE;
+    *h = (uint32_t)(bottom + 8) * SCALE;
+}
+
+static void fill(uint8_t *rgba, uint32_t w, uint32_t h, double x, double y, double rw, double rh, const uint8_t c[3]) {
+    for (uint32_t py = (uint32_t)(y * SCALE); py < (uint32_t)((y + rh) * SCALE) && py < h; py++) {
+        for (uint32_t px = (uint32_t)(x * SCALE); px < (uint32_t)((x + rw) * SCALE) && px < w; px++) {
+            uint8_t *p = rgba + ((size_t)py * w + px) * 4;
+            p[0] = c[0];
+            p[1] = c[1];
+            p[2] = c[2];
+            p[3] = 255;
+        }
+    }
+}
+
+static uint8_t *render(uint32_t *w, uint32_t *h, const Elem *blank) {
+    canvas_size(w, h);
+    uint8_t *rgba = malloc((size_t)*w * *h * 4);
+    if (!rgba) return NULL;
+    memset(rgba, 255, (size_t)*w * *h * 4);
+    const uint8_t black[3] = {0, 0, 0};
+    for (size_t i = 0; i < elem_count; i++) {
+        const Elem *e = &elems[i];
+        if (!e->visible || strcmp(e->role, "AXStaticText") != 0) continue;
+        if (e == blank) {
+            fill(rgba, *w, *h, e->x, e->y, e->w, e->h, black);
+            continue;
+        }
+        for (double gx = e->x + 4; gx + 2 <= e->x + e->w - 4; gx += 5)
+            fill(rgba, *w, *h, gx, e->y + e->h * 0.25, 2, e->h * 0.5, e->ink);
+    }
+    return rgba;
+}
+
+static json_t *write_frame(const char *path, const Elem *blank) {
+    uint32_t w, h;
+    uint8_t *rgba = render(&w, &h, blank);
+    FILE *f = rgba && path ? fopen(path, "wb") : NULL;
+    bool ok = f && fwrite(rgba, 4, (size_t)w * h, f) == (size_t)w * h;
+    if (f) fclose(f);
+    free(rgba);
+    if (!ok) return NULL;
+    uint64_t now = now_ns();
+    return json_pack("{s:s,s:s,s:i,s:i,s:i,s:f,s:i,s:I,s:I}", "path", path, "format", "rgba", "width", (int)w,
+                     "height", (int)h, "stride_bytes", (int)w * 4, "backing_scale", (double)SCALE,
+                     "image_rev", (int)image_rev, "capture_ns", (json_int_t)now, "display_time_ns", (json_int_t)now);
+}
+
+static json_t *film_frame(const char *dir, size_t index, const Elem *blank) {
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/mock-film-%zu.rgba", dir, index);
+    return write_frame(path, blank);
+}
+
+static void parse_ink(Elem *e, const char *hex) {
+    unsigned value;
+    if (!hex || hex[0] != '#' || sscanf(hex + 1, "%6x", &value) != 1) return;
+    e->ink[0] = (uint8_t)(value >> 16);
+    e->ink[1] = (uint8_t)(value >> 8);
+    e->ink[2] = (uint8_t)value;
+}
+
 static bool point_of(json_t *params, double *x, double *y) {
     json_t *jx = json_object_get(params, "x"), *jy = json_object_get(params, "y");
     if (json_is_number(jx) && json_is_number(jy)) {
@@ -535,7 +622,15 @@ static void handle(json_t *req) {
         reply(req, tree_json(), NULL, NULL);
     } else if (strcmp(op, "click") == 0 || strcmp(op, "press") == 0) {
         Elem *target = target_of(params, &x, &y);
+        const char *dir = json_string_value(json_object_get(params, "out_dir"));
+        bool film = pixels && dir && json_is_true(json_object_get(params, "film"));
+        json_t *frames = film ? json_array() : NULL;
+        if (film) json_array_append_new(frames, film_frame(dir, 0, NULL));
+        bool flash = film && target && strcmp(target->ident, "animate") == 0;
         json_t *data = activate(target, action_id);
+        if (flash) json_array_append_new(frames, film_frame(dir, 1, by_ident("status")));
+        if (film) json_array_append_new(frames, film_frame(dir, json_array_size(frames), NULL));
+        if (frames) json_object_set_new(data, "frames", frames);
         json_object_set_new(data, "x", json_real(x));
         json_object_set_new(data, "y", json_real(y));
         reply(req, data, NULL, NULL);
@@ -576,9 +671,19 @@ static void handle(json_t *req) {
         json_t *data = json_pack("{s:b,s:O}", "acknowledged", 1, "clock",
                                  json_object_get(params, "clock") ? json_object_get(params, "clock") : json_null());
         reply(req, data, NULL, NULL);
+    } else if (strcmp(op, "metrics") == 0 && leak) {
+        const char *axis = json_string_value(json_object_get(params, "axis"));
+        unsigned n = ++metric_calls;
+        reply(req, json_pack("{s:s,s:b,s:i,s:i,s:s,s:i}", "axis", axis ? axis : "", "checked", 1,
+                             "live_views", 10 + (int)n * 3, "detached_views", (int)n * 3, "leak_owner_id", "status",
+                             "main_thread_violations", 0), NULL, NULL);
     } else if (strcmp(op, "hover") == 0 || strcmp(op, "scroll") == 0 || strcmp(op, "resize") == 0 ||
                strcmp(op, "modal") == 0 || strcmp(op, "metrics") == 0) {
         reply(req, json_pack("{s:b}", "effect", 0), NULL, NULL);
+    } else if (strcmp(op, "look") == 0 && pixels) {
+        json_t *frame = write_frame(json_string_value(json_object_get(params, "out_path")), NULL);
+        if (frame) reply(req, json_pack("{s:o,s:i}", "frame", frame, "window_number", 1), NULL, NULL);
+        else reply(req, NULL, "CAPTURE_FAILED", "mock_probe requires a writable out_path");
     } else if (strcmp(op, "look") == 0) {
         reply(req, NULL, "UNSUPPORTED", "mock_probe captures no pixels");
     } else if (strcmp(op, "quit") == 0) {
@@ -603,6 +708,7 @@ static void apply_ctl(json_t *cmd, json_t *ack) {
         if (title) snprintf(e->title, sizeof(e->title), "%s", title);
         if (value) snprintf(e->value, sizeof(e->value), "%s", value);
         if (json_is_boolean(json_object_get(cmd, "enabled"))) e->enabled = json_is_true(json_object_get(cmd, "enabled"));
+        parse_ink(e, json_string_value(json_object_get(cmd, "ink")));
         bump();
         json_object_set_new(ack, "generation", json_integer(generation));
     } else if (strcmp(op, "frames") == 0) {
@@ -640,7 +746,25 @@ static int name_cmp(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+static void apply_pending(void) {
+    pthread_mutex_lock(&apply_mu);
+    json_t *list = pending_applies;
+    pending_applies = NULL;
+    pthread_mutex_unlock(&apply_mu);
+    size_t i;
+    json_t *apply;
+    json_array_foreach(list, i, apply) {
+        Elem *e = by_ref(json_string_value(json_object_get(apply, "ref")));
+        const char *value = json_string_value(json_object_get(apply, "value"));
+        if (!e || !value) continue;
+        snprintf(e->value, sizeof(e->value), "%s", value);
+        bump();
+    }
+    json_decref(list);
+}
+
 static void poll_ctl(void) {
+    apply_pending();
     if (!ctl_dir[0]) return;
     char in_dir[1200];
     ctl_path(in_dir, sizeof(in_dir), "in");
@@ -696,7 +820,8 @@ static void parse_world_map(const char *raw) {
 static void write_env_report(int argc, char **argv, const char *marker) {
     if (!ctl_dir[0]) return;
     const char *keys[] = {"CFFIXED_USER_HOME", "HOME", "SCRY_PROBE_SOCKET", "SCRY_WORLD_MAP", "SCRY_SANDBOX_MODE",
-                          "SCRY_STAGE", "SCRY_HOST", "DYLD_INSERT_LIBRARIES", "SCRY_MOCK_INJECTED"};
+                          "SCRY_STAGE", "SCRY_HOST", "DYLD_INSERT_LIBRARIES", "SCRY_MOCK_INJECTED",
+                          "SCRY_PROBE_EVIDENCE_DIR", "SCRY_MOCK_EXTRA"};
     json_t *env = json_object();
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const char *v = getenv(keys[i]);
@@ -726,6 +851,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-hello") == 0) no_hello = true;
         else if (strcmp(argv[i], "--bad-hello") == 0) bad_hello = true;
         else if (strcmp(argv[i], "--diverge-glass") == 0) diverge_glass = true;
+        else if (strcmp(argv[i], "--pixels") == 0) pixels = true;
+        else if (strcmp(argv[i], "--leak") == 0) leak = true;
         else {
             fprintf(stderr, "mock_probe: unknown argument %s\n", argv[i]);
             return 64;

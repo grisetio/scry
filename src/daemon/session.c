@@ -27,6 +27,9 @@ Session *session_new(const char *name) {
     s->ledger.time_source = SCRY_TIME_WALL;
     s->journal = json_array();
     s->films = json_object();
+    s->values = json_object();
+    s->reported_static = json_object();
+    s->samples = json_array();
     return s;
 }
 
@@ -67,6 +70,9 @@ void session_free(Session *s) {
     json_decref(s->initial);
     json_decref(s->journal);
     json_decref(s->films);
+    json_decref(s->values);
+    json_decref(s->reported_static);
+    json_decref(s->samples);
     free(s);
 }
 
@@ -135,7 +141,7 @@ json_t *session_status(Session *s) {
     if (s->hello) {
         json_object_set(info, "probe", s->hello);
         PUT(info, "bundle_id", json_string(str(s->hello, "bundle_id", "")));
-        PUT(info, "stage", json_string(scry_stage_name(s->ledger.stage)));
+        PUT(info, "stage", json_string(scry_ipc_stage_name(s->ledger.stage)));
     }
     if (s->exit_info) {
         json_object_set(info, "exit", s->exit_info);
@@ -169,7 +175,8 @@ static bool paths(Session *s) {
         scry_ipc_mkdir_p(s->dir, 0700) || lstat(s->dir, &st) || !S_ISDIR(st.st_mode) ||
         !mkdtemp(home)) return false;
     COPY(s->home, home);
-    return true;
+    return snprintf(s->evidence, sizeof(s->evidence), "%s/evidence", s->dir) < (int)sizeof(s->evidence) &&
+           !scry_ipc_mkdir_p(s->evidence, 0700) && !chmod(s->evidence, 0700);
 }
 
 static int listen_probe(Session *s) {
@@ -213,6 +220,11 @@ bool session_start(Action *a, json_t *options, json_t *initial) {
     s->ledger = (ScryFidelityLedger){.time_source = SCRY_TIME_WALL};
     s->advertised = 0;
     s->image_rev = s->generation = 0;
+    s->look = s->metrics = SUPPORT_UNKNOWN;
+    s->evidence[0] = 0;
+    json_object_clear(s->values);
+    json_object_clear(s->reported_static);
+    json_array_clear(s->samples);
     if (!paths(s)) reject(a, "SESSION_DIRECTORY", "Cannot create isolated home: %s", strerror(errno));
     if (!a->error) start_world(a, initial);
     json_decref(initial);
@@ -234,6 +246,13 @@ bool session_start(Action *a, json_t *options, json_t *initial) {
             json_decref(params);
         }
         if (!a->error) refresh(a, true);
+        if (!a->error) {
+            Image image = {0};
+            json_t *meta = snapshot_frame(a, &image, "open");
+            analyze_frame(a, meta ? &image.view : NULL, integer(meta, "window_number", 0), false);
+            if (meta) PUT(a->data, "initial_frame", meta);
+            image_release(&image);
+        }
         if (!a->error && child_exited(s)) reject(a, "TARGET_EXITED", "Target exited after hello");
     }
     if (listener >= 0) close(listener);
@@ -271,7 +290,7 @@ static void start_command(Action *a) {
         reject(a, "NO_SESSION", "No launch configuration for %s", s->name);
         return;
     }
-    const char *old_stage = scry_stage_name(s->ledger.stage);
+    const char *old_stage = scry_ipc_stage_name(s->ledger.stage);
     const char *stage = str(a->args, "stage", opening ? "layout" : old_stage);
     const char *host = str(a->args, "host", eq(stage, "layout") ? "local" :
                            eq(stage, old_stage) ? scry_stage_host_name(s->ledger.stage) : "vm");
@@ -286,10 +305,12 @@ static void start_command(Action *a) {
         attach_status(a);
         return;
     }
-    if ((opening && !eq(stage, "layout")) || !stage_supported(s, stage) ||
+    char glassd[SCRY_MAX_PATH] = "";
+    bool backend = eq(stage, "glass") && eq(host, "local") && resolve_glassd(glassd);
+    if ((eq(stage, "glass") && !backend && (opening || !stage_supported(s, stage))) ||
         (eq(stage, "layout") && !eq(host, "local"))) {
-        reject(a, "STAGE_UNAVAILABLE", "%s/%s is unavailable: no connected %s backend",
-               stage, host, eq(host, "vm") ? "scry-vmd" : "scry-glassd");
+        reject(a, "STAGE_UNAVAILABLE", "%s/%s is unavailable: no %s backend (set %s or install it beside scryd)",
+               stage, host, eq(host, "vm") ? "scry-vmd" : "scry-glassd", SCRY_ENV_GLASS_BIN);
         return;
     }
     if (eq(a->cmd, "reload") && !build_target(a, str(a->args, "build", NULL))) return;
@@ -301,16 +322,18 @@ static void start_command(Action *a) {
     json_t *options = json_deep_copy(opening ? a->args : s->options);
     PUT(options, "stage", json_string(stage));
     PUT(options, "host", json_string(host));
+    if (backend) PUT(options, "glass_bin", json_string(glassd));
+    else json_object_del(options, "glass_bin");
     json_t *initial = opening ? NULL : restore || !s->world ? json_incref(s->initial) :
                       scry_world_export_frozen(s->world);
     bool started = session_start(a, options, initial);
     json_decref(options);
     json_decref(initial);
     if (!started) return;
-    if (!eq(stage, scry_stage_name(s->ledger.stage)) || !eq(host, scry_stage_host_name(s->ledger.stage))) {
+    if (!eq(stage, scry_ipc_stage_name(s->ledger.stage)) || !eq(host, scry_stage_host_name(s->ledger.stage))) {
         defect(a, SCRY_DEFECT_STAGE_DIVERGENCE, SCRY_SEVERITY_FAIL, NULL, "Probe reported a different stage or host");
         reject(a, "STAGE_UNAVAILABLE", "Requested %s/%s, probe reported %s/%s", stage, host,
-               scry_stage_name(s->ledger.stage), scry_stage_host_name(s->ledger.stage));
+               scry_ipc_stage_name(s->ledger.stage), scry_stage_host_name(s->ledger.stage));
         session_stop(s, opening ? CLOSED : CRASHED);
         attach_status(a);
         return;

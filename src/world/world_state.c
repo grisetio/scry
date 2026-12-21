@@ -944,6 +944,7 @@ int scry_world_import_frozen(ScryWorld *w, const json_t *frozen, char *err_buf, 
                     w->hold_cap = ncap;
                 }
                 WorldHold *dst = &w->holds[w->hold_count++];
+                dst->captured = false;
                 snprintf(dst->id, sizeof(dst->id), "%s", json_string_value(json_object_get(h, "id")));
                 snprintf(dst->target, sizeof(dst->target), "%s", json_string_value(json_object_get(h, "target")));
             }

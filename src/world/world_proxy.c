@@ -193,14 +193,12 @@ static void unix_reply(ScryWorld *w, WorldConn *c, json_t *result, json_t *error
     if (error) {
         if (c->req_has_v) {
             json_object_set_new(resp, "ok", json_false());
-            json_object_set_new(resp, "result", json_null());
         }
         json_object_set_new(resp, "error", error);
         json_decref(result);
     } else {
         if (c->req_has_v) {
             json_object_set_new(resp, "ok", json_true());
-            json_object_set_new(resp, "error", json_null());
         }
         json_object_set_new(resp, "result", result ? result : json_null());
     }
@@ -555,7 +553,8 @@ static void conn_dispatch(ScryWorld *w, WorldConn *c) {
     w->requests_total++;
     conn_emit(w, c, "world.request", "");
     for (size_t i = 0; i < w->hold_count; i++) {
-        if (world_target_matches(w->holds[i].target, c->ep, c->target)) {
+        if (!w->holds[i].captured && world_target_matches(w->holds[i].target, c->ep, c->target)) {
+            w->holds[i].captured = true;
             snprintf(c->hold_id, sizeof(c->hold_id), "%s", w->holds[i].id);
             c->st = WORLD_CONN_PENDING;
             char extra[SCRY_MAX_ID + 8];

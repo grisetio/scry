@@ -212,6 +212,7 @@ int main(int argc, char **argv) {
         }
     }
     ttl_ms = parse_ms(ttl, SCRY_DEFAULT_SESSION_TTL_MS);
+    register_core_hooks();
     char raw[SCRY_MAX_PATH], pid[SCRY_MAX_PATH], socket[SCRY_MAX_PATH], link[SCRY_MAX_PATH] = "";
     umask(0077);
     if (!ttl_ms || scry_ipc_resolve_state_dir(dir, raw, sizeof(raw)) ||

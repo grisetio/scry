@@ -74,61 +74,92 @@ bool scry_temporal_detect_flash(
     size_t w = curr->width, h = curr->height, tile = cfg->tile_size;
     size_t columns = (w + tile - 1) / tile, rows = (h + tile - 1) / tile;
     if (columns * rows > UINT32_MAX) return false;
-    float *work = malloc(4 * w * sizeof(float));
-    double *means = calloc(2 * columns, sizeof(double));
-    if (!work || !means) {
+    float *work = malloc(5 * w * sizeof(float));
+    double *sums = calloc(5 * columns, sizeof(double));
+    if (!work || !sums) {
         free(work);
-        free(means);
+        free(sums);
         return false;
     }
-    float *a = work, *b = a + w, *c = b + w, *scratch = c + w;
+    float *a = work, *b = a + w, *c = b + w, *e = c + w, *scratch = e + w;
+    double corroborated_max = 0;
+    ScryRect corroborated_region = {0};
+    uint32_t corroborated_x = 0, corroborated_y = 0;
     for (size_t y = 0; y < h; y += tile) {
         size_t height = h - y < tile ? h - y : tile;
         for (size_t j = y; j < y + height; ++j) {
             luma_row(prev, j, a, scratch);
             luma_row(curr, j, b, scratch);
             luma_row(next, j, c, scratch);
-            abs_diff(b, a, w);
-            abs_diff(b, c, w);
+            vDSP_vsub(a, 1, c, 1, e, 1, w);
+            vDSP_vsub(a, 1, b, 1, a, 1, w);
+            vDSP_vsub(c, 1, b, 1, c, 1, w);
+            vDSP_vabs(e, 1, e, 1, w);
             for (size_t i = 0; i < columns; ++i) {
                 size_t x = i * tile;
                 size_t width = w - x < tile ? w - x : tile;
-                float before, after;
-                vDSP_meanv(a + x, 1, &before, width);
-                vDSP_meanv(c + x, 1, &after, width);
-                means[2 * i] += before;
-                means[2 * i + 1] += after;
+                float rise, fall, rise_abs, fall_abs, recurrence;
+                vDSP_meanv(a + x, 1, &rise, width);
+                vDSP_meanv(c + x, 1, &fall, width);
+                vDSP_vabs(a + x, 1, scratch, 1, width);
+                vDSP_meanv(scratch, 1, &rise_abs, width);
+                vDSP_vabs(c + x, 1, scratch, 1, width);
+                vDSP_meanv(scratch, 1, &fall_abs, width);
+                vDSP_meanv(e + x, 1, &recurrence, width);
+                double *t = sums + 5 * i;
+                t[0] += rise_abs;
+                t[1] += fall_abs;
+                t[2] += rise;
+                t[3] += fall;
+                t[4] += recurrence;
             }
         }
         for (size_t i = 0; i < columns; ++i) {
             size_t x = i * tile;
-            double impulse = fmin(means[2 * i], means[2 * i + 1]) / height;
-            means[2 * i] = means[2 * i + 1] = 0;
+            double *t = sums + 5 * i;
+            double impulse = fmin(t[0], t[1]) / height;
+            double rise = t[2] / height, fall = t[3] / height, recurrence = t[4] / height;
+            for (size_t k = 0; k < 5; ++k) t[k] = 0;
+            double directional = rise * fall > 0 ? fmin(fabs(rise), fabs(fall)) : 0;
+            bool corroborated = impulse > 0 &&
+                (directional >= cfg->threshold_luma || recurrence <= 0.5 * impulse);
+            ScryRect region = {x, y, w - x < tile ? w - x : tile, height};
             out->mean_impulse += impulse;
-            if (impulse > 0 && impulse >= cfg->threshold_luma) ++out->affected_tiles;
+            if (corroborated && impulse >= cfg->threshold_luma) ++out->affected_tiles;
             if (impulse > out->max_impulse) {
                 out->max_impulse = impulse;
                 out->worst_tile_x = (uint32_t)i;
                 out->worst_tile_y = (uint32_t)(y / tile);
-                out->worst_region_px = (ScryRect){x, y, w - x < tile ? w - x : tile, height};
+                out->worst_region_px = region;
+            }
+            if (corroborated && impulse >= cfg->threshold_luma && impulse > corroborated_max) {
+                corroborated_max = impulse;
+                corroborated_x = (uint32_t)i;
+                corroborated_y = (uint32_t)(y / tile);
+                corroborated_region = region;
             }
         }
     }
-    free(means);
+    free(sums);
     free(work);
     out->mean_impulse /= columns * rows;
     out->detected = out->affected_tiles > 0;
+    if (out->detected) {
+        out->worst_tile_x = corroborated_x;
+        out->worst_tile_y = corroborated_y;
+        out->worst_region_px = corroborated_region;
+    }
     if (finding && out->detected) {
         ScryRect r = out->worst_region_px;
         double s = curr->backing_scale;
         finding->code = SCRY_DEFECT_TRANSIENT_FLASH;
         finding->severity = SCRY_SEVERITY_FAIL;
         finding->region_pt = (ScryRect){r.x / s, r.y / s, r.w / s, r.h / s};
-        finding->measured_value = out->max_impulse;
+        finding->measured_value = corroborated_max;
         finding->threshold_value = cfg->threshold_luma;
         snprintf(finding->summary, sizeof(finding->summary),
                  "Transient flash in %u tiles, peak luma impulse %.4f",
-                 out->affected_tiles, out->max_impulse);
+                 out->affected_tiles, corroborated_max);
     }
     return true;
 }

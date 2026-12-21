@@ -1,20 +1,19 @@
 #include "daemon.h"
+#include "scry/core.h"
 
 #include <math.h>
 
-typedef struct {
-    uint8_t *bytes, *pixels;
-    size_t length;
-    ScryFrameView view;
-} Image;
+#define MATRIX_MAX 32
+#define LEAK_SAMPLES 6
+#define ENERGY_FRAMES 6
 
-static void release(Image *image) {
+void image_release(Image *image) {
     free(image->pixels);
     free(image->bytes);
     *image = (Image){0};
 }
 
-static bool load(Action *a, Image *image, const char *path, json_t *frame) {
+bool image_load(Action *a, Image *image, const char *path, json_t *frame) {
     image->bytes = read_artifact(path, FRAME_LIMIT, &image->length);
     if (!image->bytes) {
         reject(a, "FRAME_READ", "Expected a readable, nonempty image up to 128 MiB: %s", path ? path : "");
@@ -40,10 +39,50 @@ static bool load(Action *a, Image *image, const char *path, json_t *frame) {
         view->backing_scale <= 0 || integer(frame, "image_rev", -1) < 0 ||
         integer(frame, "capture_ns", 0) < 0 || integer(frame, "display_time_ns", 0) < 0))) {
         reject(a, "INVALID_FRAME", "Unsupported, damaged or inconsistent %s frame: %s", format, path);
-        release(image);
+        image_release(image);
         return false;
     }
     return true;
+}
+
+bool evidence_path(Session *s, char *out, size_t size, const char *tag, const char *suffix) {
+    static unsigned serial;
+    if (!s->evidence[0]) return false;
+    int n = snprintf(out, size, "%s/%s-%u%s", s->evidence, tag, ++serial, suffix);
+    return n > 0 && (size_t)n < size;
+}
+
+static void forgive(Action *a, const char *gap) {
+    if (!a->error) return;
+    json_t *gaps = GET(a->data, "evidence_gaps");
+    if (!json_is_array(gaps)) {
+        gaps = json_array();
+        PUT(a->data, "evidence_gaps", gaps);
+    }
+    json_array_append_new(gaps, json_pack("{s:s,s:O}", "evidence", gap, "error", a->error));
+    json_decref(a->error);
+    a->error = NULL;
+}
+
+json_t *snapshot_frame(Action *a, Image *image, const char *tag) {
+    Session *s = a->s;
+    char path[SCRY_MAX_PATH], name[64];
+    snprintf(name, sizeof(name), "a%llu-%s", (unsigned long long)a->id, tag);
+    if (a->error || s->look == UNSUPPORTED || !evidence_path(s, path, sizeof(path), name, ".png")) return NULL;
+    json_t *params = json_pack("{s:s}", "out_path", path);
+    json_t *data = probe_optional(a, SCRY_PROBE_OP_LOOK, params);
+    json_decref(params);
+    if (!data) return NULL;
+    json_t *frame = GET(data, "frame");
+    const char *file = str(frame, "path", "");
+    json_t *meta = NULL;
+    if (json_is_object(frame)) PUT(frame, "window_number", json_integer(integer(data, "window_number", 0)));
+    if (*file == '/' && image_load(a, image, file, frame)) {
+        meta = json_incref(frame);
+        observe(s, SCRY_CAP_LAYER_PIXELS);
+    } else forgive(a, tag);
+    json_decref(data);
+    return meta;
 }
 
 static uint32_t pixel(double value, uint32_t limit) {
@@ -91,7 +130,7 @@ static bool crop(Action *a, Image *image, const ScryElementSnapshot *e, unsigned
         return false;
     }
     uint32_t width = (end_x - x) * scale, height = (end_y - y) * scale;
-    uint8_t *out = malloc(width * height * 4);
+    uint8_t *out = malloc((size_t)width * height * 4);
     if (!out) {
         reject(a, "FRAME_MEMORY", "Cannot allocate crop");
         return false;
@@ -99,7 +138,7 @@ static bool crop(Action *a, Image *image, const ScryElementSnapshot *e, unsigned
     for (uint32_t j = 0; j < height; j++) {
         const uint8_t *row = v->rgba + (y + j / scale) * v->stride_bytes;
         for (uint32_t k = 0; k < width; k++) {
-            uint8_t *dst = out + (j * width + k) * 4;
+            uint8_t *dst = out + ((size_t)j * width + k) * 4;
             memcpy(dst, row + (x + k / scale) * 4, 4);
             if (grid && (!(j % scale) || !(k % scale))) {
                 for (int c = 0; c < 3; c++) dst[c] /= 2;
@@ -112,28 +151,46 @@ static bool crop(Action *a, Image *image, const ScryElementSnapshot *e, unsigned
     v->width = width;
     v->height = height;
     v->stride_bytes = width * 4;
-    PUT(a->data, "region_pt", rect_json(e->frame_pt));
-    PUT(a->data, "magnification", json_integer(scale));
     return true;
 }
 
-static bool save(Action *a, Image *image, json_t *frame, json_t *params, bool render) {
-    const char *out = str(params, "out", NULL);
-    const char *format = render ? "png" : str(frame, "format", "png");
-    char path[SCRY_MAX_PATH];
-    if (!out) {
-        if (snprintf(path, sizeof(path), "%s/frames/frame-XXXXXX.%s", a->s->isolated ? state_dir : a->s->dir,
-                     format) >= (int)sizeof(path) || !ensure_parent(path)) return false;
-        int fd = mkstemps(path, (int)strlen(format) + 1);
-        if (fd < 0) return false;
-        close(fd);
-        out = path;
-    }
-    bool ok = render ? write_png(out, &image->view) : write_artifact(out, image->bytes, image->length);
-    if (!ok) {
-        if (out == path) unlink(path);
+static bool loupe(Action *a, Image *image, const ScryElementSnapshot *e, unsigned scale, bool grid,
+                  const char *path) {
+    const ScryOracleHooks *hooks = scry_oracle_get_hooks();
+    ScryFrameView *v = &image->view;
+    uint32_t x, y, end_x, end_y;
+    if (hooks == scry_oracle_builtin_hooks() || !hooks->compose_evidence ||
+        !region(v, e, &x, &y, &end_x, &end_y)) return false;
+    ScryRect roi = {x, y, end_x - x, end_y - y};
+    char kind[32];
+    snprintf(kind, sizeof(kind), "loupe:%u%s", scale, grid ? ":grid" : "");
+    if (hooks->compose_evidence(hooks->ctx, kind, path, v, 1, &roi)) return false;
+    Image composed = {0};
+    if (!image_load(a, &composed, path, NULL)) {
+        forgive(a, "loupe");
         return false;
     }
+    image_release(image);
+    *image = composed;
+    return true;
+}
+
+static bool write_frame(Action *a, Image *image, json_t *frame, const char *out, bool render) {
+    char path[SCRY_MAX_PATH];
+    if (!out) {
+        if (!render) return true;
+        if (!evidence_path(a->s, path, sizeof(path), a->cmd, ".png")) {
+            if (snprintf(path, sizeof(path), "%s/frames/frame-XXXXXX.png", a->s->isolated ? state_dir : a->s->dir) >=
+                (int)sizeof(path) || !ensure_parent(path)) return false;
+            int fd = mkstemps(path, 4);
+            if (fd < 0) return false;
+            close(fd);
+        }
+        out = path;
+    }
+    if (!ensure_parent(out)) return false;
+    bool ok = render ? write_png(out, &image->view) : write_artifact(out, image->bytes, image->length);
+    if (!ok) return false;
     PUT(frame, "path", json_string(out));
     if (render) {
         PUT(frame, "format", json_string("png"));
@@ -144,74 +201,137 @@ static bool save(Action *a, Image *image, json_t *frame, json_t *params, bool re
     return true;
 }
 
+static json_t *look(Action *a, json_t *matrix, Image *image, int64_t *window) {
+    Session *s = a->s;
+    char path[SCRY_MAX_PATH];
+    json_t *request = json_object();
+    if (evidence_path(s, path, sizeof(path), "look", ".png")) PUT(request, "out_path", json_string(path));
+    if (matrix) json_object_set(request, "matrix", matrix);
+    json_t *data = probe_call(a, SCRY_PROBE_OP_LOOK, request);
+    json_decref(request);
+    if (!data) {
+        if (eq(str(a->error, "code", ""), "UNSUPPORTED") || eq(str(a->error, "code", ""), "UNKNOWN_OP"))
+            s->look = UNSUPPORTED;
+        return NULL;
+    }
+    s->look = SUPPORTED;
+    json_t *frame = json_incref(GET(data, "frame"));
+    const char *file = str(frame, "path", "");
+    if (matrix && !json_equal(matrix, GET(data, "matrix")))
+        reject(a, "MATRIX_UNAVAILABLE", "Probe did not confirm the requested matrix variant");
+    else if (*file != '/' || strlen(file) >= SCRY_MAX_PATH || !str(frame, "format", NULL))
+        reject(a, "INVALID_FRAME", "look requires an absolute frame path and format");
+    else if (image_load(a, image, file, frame)) {
+        if (!matrix) {
+            s->image_rev = (uint64_t)integer(frame, "image_rev", (json_int_t)s->image_rev);
+            s->ledger.backing_scale = image->view.backing_scale;
+        }
+        observe(s, SCRY_CAP_LAYER_PIXELS);
+        if (window) *window = integer(data, "window_number", 0);
+        if (matrix && GET(data, "note")) PUT(frame, "note", json_incref(GET(data, "note")));
+        if (matrix) PUT(frame, "matrix_applied", json_boolean(!GET(data, "matrix_applied") ||
+                                                              flag(data, "matrix_applied")));
+    }
+    json_decref(data);
+    if (a->error) {
+        json_decref(frame);
+        image_release(image);
+        return NULL;
+    }
+    return frame;
+}
+
 json_t *capture(Action *a, json_t *params) {
     Session *s = a->s;
     const char *ref = str(params, "ref", NULL);
-    const ScryElementSnapshot *e = by_ref(&s->live, ref);
+    const ScryElementSnapshot *e = ref ? lookup(&s->live, ref) : NULL;
     bool zoom = eq(a->cmd, "zoom"), mark = flag(params, "annotate");
     json_int_t scale = zoom ? integer(params, "scale", 4) : 1;
     if ((ref && !e) || (zoom && (!e || (scale != 4 && scale != 8)))) {
         reject(a, "INVALID_ARGUMENT", "Expected a live reference and 4x or 8x zoom");
         return NULL;
     }
-    json_t *request = json_object();
-    PUT(request, "raw", json_boolean(flag(params, "raw")));
-    if (GET(params, "matrix")) json_object_set(request, "matrix", GET(params, "matrix"));
-    json_t *data = probe_call(a, SCRY_PROBE_OP_LOOK, request);
-    json_decref(request);
-    if (!data) return NULL;
-    json_t *frame = GET(data, "frame");
-    const char *path = str(frame, "path", "");
     Image img = {0};
-    if (GET(params, "matrix") && !json_equal(GET(params, "matrix"), GET(data, "matrix")))
-        reject(a, "MATRIX_UNAVAILABLE", "Probe did not confirm the requested matrix variant");
-    else if (*path != '/' || strlen(path) >= SCRY_MAX_PATH || !str(frame, "format", NULL))
-        reject(a, "INVALID_FRAME", "look requires an absolute frame path and format");
-    else if (load(a, &img, path, frame)) {
-        s->image_rev = (uint64_t)integer(frame, "image_rev", 0);
-        s->ledger.backing_scale = img.view.backing_scale;
-        observe(s, SCRY_CAP_LAYER_PIXELS);
-        analyze_frame(a, &img.view);
-        if (mark) annotate(a, &img);
-        if (e) crop(a, &img, e, (unsigned)scale, zoom && flag(params, "grid"));
-        if (!a->error && !save(a, &img, frame, params, mark || e))
+    int64_t window = 0;
+    json_t *frame = look(a, NULL, &img, &window);
+    if (!frame) return NULL;
+    analyze_frame(a, &img.view, window, zoom);
+    if (mark) annotate(a, &img);
+    bool render = mark || e;
+    const char *out = str(params, "out", NULL);
+    if (e) {
+        char path[SCRY_MAX_PATH] = "";
+        if (!out && evidence_path(s, path, sizeof(path), zoom ? "zoom" : "crop", ".png")) out = path;
+        bool composed = zoom && out && loupe(a, &img, e, (unsigned)scale, flag(params, "grid"), out);
+        PUT(a->data, "region_pt", rect_json(e->frame_pt));
+        PUT(a->data, "magnification", json_integer(scale));
+        PUT(a->data, "target", json_string(e->identifier[0] ? e->identifier : e->ref));
+        PUT(a->data, "composed_by_core", json_boolean(composed));
+        if (composed) {
+            render = false;
+            PUT(frame, "path", json_string(out));
+            PUT(frame, "format", json_string("png"));
+            PUT(frame, "width", json_integer(img.view.width));
+            PUT(frame, "height", json_integer(img.view.height));
+            PUT(frame, "stride_bytes", json_integer(img.view.stride_bytes));
+            out = NULL;
+        } else crop(a, &img, e, (unsigned)scale, zoom && flag(params, "grid"));
+        if (!composed && !render) out = NULL;
+        if (!a->error && (render || out) && !write_frame(a, &img, frame, out, render))
             reject(a, "FRAME_WRITE", "Cannot save frame: %s", strerror(errno));
+    } else if (!a->error && (render || out) && !write_frame(a, &img, frame, out, render))
+        reject(a, "FRAME_WRITE", "Cannot save frame: %s", strerror(errno));
+    image_release(&img);
+    if (a->error) {
+        json_decref(frame);
+        return NULL;
     }
-    release(&img);
-    json_t *result = a->error ? NULL : json_incref(frame);
-    json_decref(data);
-    return result;
+    return frame;
 }
 
 static void diff(Action *a) {
     Image left = {0}, right = {0};
     const ScryOracleHooks *hooks = scry_oracle_get_hooks();
-    if (load(a, &left, str(a->args, "a", ""), NULL) && load(a, &right, str(a->args, "b", ""), NULL)) {
+    if (image_load(a, &left, str(a->args, "a", ""), NULL) && image_load(a, &right, str(a->args, "b", ""), NULL)) {
         ScryDiffMetrics m = {0};
         if (!hooks->diff_frames || hooks->diff_frames(hooks->ctx, &left.view, &right.view, &m))
             reject(a, "DIFF_FAILED", "Cannot compare frames; equal dimensions are required");
         else {
             PUT(a->data, "changed_pixel_ratio", json_real(m.changed_pixel_ratio));
             PUT(a->data, "computed_by_core", json_boolean(m.computed_by_core));
-            if (m.computed_by_core) {
+            json_t *gaps = json_array();
+            if (m.perceptual_valid) {
                 PUT(a->data, "local_ssim", json_real(m.local_ssim));
                 PUT(a->data, "oklab_delta_e", json_real(m.oklab_delta_e));
-                PUT(a->data, "flash_score", json_real(m.flash_score));
+            } else {
+                json_array_append_new(gaps, json_string("local_ssim"));
+                json_array_append_new(gaps, json_string("oklab_delta_e"));
+            }
+            if (m.flow_valid) {
                 PUT(a->data, "flow_dx", json_real(m.flow_dx));
                 PUT(a->data, "flow_dy", json_real(m.flow_dy));
-            } else PUT(a->data, "unverified", json_pack("[s,s,s,s]", "local_ssim", "oklab_delta_e", "flash", "flow"));
+            } else json_array_append_new(gaps, json_string("flow"));
+            json_array_append_new(gaps, json_string("flash"));
+            PUT(a->data, "unverified", gaps);
+            char path[SCRY_MAX_PATH];
+            const char *out = str(a->args, "out", NULL);
+            if (!out && evidence_path(a->s, path, sizeof(path), "diff", ".png")) out = path;
+            ScryFrameView views[] = {left.view, right.view};
+            if (out && m.computed_by_core && hooks->compose_evidence &&
+                !hooks->compose_evidence(hooks->ctx, "diff3", out, views, 2, NULL))
+                PUT(a->data, "path", json_string(out));
             snprintf(a->summary, sizeof(a->summary), "diff: %.4f%% changed (%s)", m.changed_pixel_ratio * 100,
-                     m.computed_by_core ? "core" : "exact RGBA only; perceptual metrics unavailable");
+                     m.computed_by_core ? "core perceptual" : "exact RGBA only; perceptual metrics unavailable");
         }
     }
-    release(&left);
-    release(&right);
+    image_release(&left);
+    image_release(&right);
 }
 
 static void measure(Action *a) {
     const Tree *tree = &a->s->live;
-    const ScryElementSnapshot *first = by_ref(tree, str(a->args, "ref", NULL));
-    const ScryElementSnapshot *second = by_ref(tree, str(a->args, "ref2", NULL));
+    const ScryElementSnapshot *first = lookup(tree, str(a->args, "ref", NULL));
+    const ScryElementSnapshot *second = lookup(tree, str(a->args, "ref2", NULL));
     if (!first || (GET(a->args, "ref2") && !second)) {
         reject(a, "NO_TARGET", "Expected one or two live references");
         return;
@@ -223,11 +343,24 @@ static void measure(Action *a) {
     if (second) {
         ScryRect t = second->frame_pt;
         double dx = (t.x + t.w / 2) - (r.x + r.w / 2), dy = (t.y + t.h / 2) - (r.y + r.h / 2);
+        double gap_x = fmax(t.x - (r.x + r.w), r.x - (t.x + t.w));
+        double gap_y = fmax(t.y - (r.y + r.h), r.y - (t.y + t.h));
         PUT(a->data, "frame2", rect_json(t));
         PUT(a->data, "dx", json_real(dx));
         PUT(a->data, "dy", json_real(dy));
         PUT(a->data, "distance", json_real(hypot(dx, dy)));
+        PUT(a->data, "gap_x", json_real(gap_x));
+        PUT(a->data, "gap_y", json_real(gap_y));
     }
+}
+
+static bool identical(const ScryFrameView *a, const ScryFrameView *b) {
+    if (a->width != b->width || a->height != b->height) return false;
+    for (uint32_t y = 0; y < a->height; y++) {
+        if (memcmp(a->rgba + (size_t)y * a->stride_bytes, b->rgba + (size_t)y * b->stride_bytes, (size_t)a->width * 4))
+            return false;
+    }
+    return true;
 }
 
 static void film(Action *a) {
@@ -240,36 +373,56 @@ static void film(Action *a) {
     else json_object_set(a->data, "frames", stored);
     json_t *frames = GET(a->data, "frames");
     if (a->error) return;
-    if (json_array_size(frames) != 2) {
-        reject(a, "NO_FILM", "No complete before and after recording");
+    size_t count = json_array_size(frames);
+    if (count < 2 || count > 64) {
+        reject(a, "NO_FILM", "No recording with at least a before and after frame");
         return;
     }
-    Image images[2] = {0};
-    for (size_t i = 0; i < 2; i++) {
+    Image *images = calloc(count, sizeof(*images));
+    ScryFrameView *views = calloc(count, sizeof(*views));
+    if (!images || !views) reject(a, "FRAME_MEMORY", "Cannot allocate film");
+    for (size_t i = 0; !a->error && i < count; i++) {
         json_t *frame = json_array_get(frames, i);
-        if (!load(a, &images[i], str(frame, "path", ""), frame)) break;
+        if (image_load(a, &images[i], str(frame, "path", ""), frame)) views[i] = images[i].view;
     }
     if (!a->error) {
-        ScryFrameView views[] = {images[0].view, images[1].view};
-        bool identical = views[0].width == views[1].width && views[0].height == views[1].height;
-        for (uint32_t y = 0; identical && y < views[0].height; y++)
-            identical = !memcmp(views[0].rgba + y * views[0].stride_bytes,
-                                views[1].rgba + y * views[1].stride_bytes, views[0].width * 4);
-        PUT(a->data, "runs", identical ? json_pack("[i]", 2) : json_pack("[i,i]", 1, 1));
+        json_t *runs = json_array();
+        size_t run = 1;
+        for (size_t i = 1; i <= count; i++) {
+            if (i < count && identical(&views[i - 1], &views[i])) {
+                run++;
+                continue;
+            }
+            json_array_append_new(runs, json_integer((json_int_t)run));
+            run = 1;
+        }
         PUT(a->data, "action_id", json_integer((json_int_t)id));
         PUT(a->data, "continuous", json_false());
-        snprintf(a->summary, sizeof(a->summary), "film: two checkpoints, %s; intervening frames unobserved",
-                 identical ? "identical" : "different");
+        snprintf(a->summary, sizeof(a->summary), "film: %zu captured frames in %zu runs; unsampled frames unobserved",
+                 count, json_array_size(runs));
+        PUT(a->data, "runs", runs);
         const ScryOracleHooks *hooks = scry_oracle_get_hooks();
+        char path[SCRY_MAX_PATH];
         if (hooks != scry_oracle_builtin_hooks() && hooks->compose_evidence) {
-            char path[SCRY_MAX_PATH];
-            if (snprintf(path, sizeof(path), "%s/film-%s.png", s->dir, key) >= (int)sizeof(path) ||
-                hooks->compose_evidence(hooks->ctx, "film", path, views, 2, NULL))
+            if (!evidence_path(s, path, sizeof(path), "film", ".png") &&
+                snprintf(path, sizeof(path), "%s/film-%s.png", s->dir, key) >= (int)sizeof(path))
+                reject(a, "COMPOSE_FAILED", "Cannot name film");
+            else if (hooks->compose_evidence(hooks->ctx, "film", path, views, count, NULL))
                 reject(a, "COMPOSE_FAILED", "Cannot compose film");
             else PUT(a->data, "path", json_string(path));
         }
     }
-    for (size_t i = 0; i < 2; i++) release(&images[i]);
+    for (size_t i = 0; images && i < count; i++) image_release(&images[i]);
+    free(images);
+    free(views);
+}
+
+static json_t *default_presets(const char *axis) {
+    if (eq(axis, "appearance")) return json_pack("[s,s]", "light", "dark");
+    if (eq(axis, "contrast")) return json_pack("[s,s]", "normal", "high");
+    if (eq(axis, "scale")) return json_pack("[s,s]", "1x", "2x");
+    if (eq(axis, "rtl")) return json_pack("[s]", "rtl");
+    return json_pack("[s]", "default");
 }
 
 static void matrix(Action *a) {
@@ -278,29 +431,218 @@ static void matrix(Action *a) {
         reject(a, "INVALID_ARGUMENT", "Expected matrix axes and optional presets");
         return;
     }
-    json_t *cells = json_array();
+    json_t *cells = json_array(), *gaps = json_array();
     PUT(a->data, "cells", cells);
-    size_t i;
+    PUT(a->data, "unverified", gaps);
+    Image *images = calloc(MATRIX_MAX, sizeof(*images));
+    size_t tiles = 0, i;
     json_t *axis;
+    if (!images) reject(a, "FRAME_MEMORY", "Cannot allocate matrix");
     json_array_foreach(axes, i, axis) {
-        size_t count = json_array_size(presets);
-        for (size_t j = 0; j < (count ? count : 1); j++) {
-            json_t *preset = count ? json_array_get(presets, j) : json_null();
-            if (!json_is_string(axis) || (count && !json_is_string(preset))) {
+        if (a->error) break;
+        if (!json_is_string(axis)) {
+            reject(a, "INVALID_ARGUMENT", "Expected string axes and presets");
+            break;
+        }
+        json_t *list = json_array_size(presets) ? json_incref(presets) : default_presets(json_string_value(axis));
+        size_t j;
+        json_t *preset;
+        json_array_foreach(list, j, preset) {
+            if (a->error || tiles == MATRIX_MAX) break;
+            if (!json_is_string(preset)) {
                 reject(a, "INVALID_ARGUMENT", "Expected string axes and presets");
-                return;
+                break;
             }
-            json_t *cell = json_pack("{s:{s:O,s:O}}", "matrix", "axis", axis, "preset", preset);
-            json_t *frame = capture(a, cell);
-            if (!frame) {
-                json_decref(cell);
-                return;
+            json_t *variant = json_pack("{s:O,s:O}", "axis", axis, "preset", preset);
+            int64_t window = 0;
+            json_t *frame = look(a, variant, &images[tiles], &window);
+            if (frame) {
+                bool mirrored = eq(json_string_value(axis), "rtl");
+                if (mirrored) json_array_append_new(gaps, json_pack("{s:O,s:s}", "variant", variant,
+                    "reason", "tree geometry is not mirrored, so pixel oracles were skipped"));
+                analyze_frame(a, mirrored ? NULL : &images[tiles].view, window, true);
+                json_array_append_new(cells, json_pack("{s:O,s:o}", "matrix", variant, "frame", frame));
+                tiles++;
             }
-            PUT(cell, "frame", frame);
-            json_array_append_new(cells, cell);
+            json_decref(variant);
+        }
+        json_decref(list);
+    }
+    const ScryOracleHooks *hooks = scry_oracle_get_hooks();
+    char path[SCRY_MAX_PATH], kind[48];
+    if (!a->error && tiles > 1 && hooks != scry_oracle_builtin_hooks() && hooks->compose_evidence &&
+        evidence_path(a->s, path, sizeof(path), "matrix", ".png")) {
+        ScryFrameView views[MATRIX_MAX];
+        for (size_t k = 0; k < tiles; k++) views[k] = images[k].view;
+        snprintf(kind, sizeof(kind), "matrix:1x%zu", tiles);
+        if (!hooks->compose_evidence(hooks->ctx, kind, path, views, tiles, NULL)) PUT(a->data, "path", json_string(path));
+    }
+    for (size_t k = 0; images && k < MATRIX_MAX; k++) image_release(&images[k]);
+    free(images);
+    snprintf(a->summary, sizeof(a->summary), "matrix: %zu probe-confirmed variants", json_array_size(cells));
+}
+
+static void wait_ms(Session *s, uint64_t ms) {
+    uint64_t deadline = scry_monotonic_ns() + ms * NS_PER_MS;
+    while (!stopping && scry_monotonic_ns() < deadline) {
+        poll(NULL, 0, 25);
+        probe_drain(s);
+    }
+}
+
+static json_t *metrics(Action *a, const char *axis, uint64_t budget_ms) {
+    json_t *params = json_pack("{s:s,s:I}", "axis", axis, "budget_ms", (json_int_t)budget_ms);
+    json_t *data = probe_optional(a, SCRY_PROBE_OP_METRICS, params);
+    json_decref(params);
+    if (data && (!eq(str(data, "axis", axis), axis) || !flag(data, "checked"))) {
+        json_decref(data);
+        return NULL;
+    }
+    return data;
+}
+
+static bool series(json_t *samples, const char *key, double *values, size_t *count) {
+    size_t i, n = 0;
+    json_t *v;
+    json_array_foreach(samples, i, v) {
+        if (json_is_number(GET(v, key))) values[n++] = json_number_value(GET(v, key));
+    }
+    *count = n;
+    return n >= LEAK_SAMPLES;
+}
+
+static json_t *leaks(Action *a, uint64_t end) {
+    Session *s = a->s;
+    size_t taken = 0;
+    for (size_t i = 0; i < LEAK_SAMPLES && !a->error && scry_monotonic_ns() < end; i++) {
+        if (i) wait_ms(s, 300);
+        probe_drain(s);
+        json_t *data = metrics(a, "leaks", (end - scry_monotonic_ns()) / NS_PER_MS);
+        if (!data) break;
+        record_sample(s, data, s->last_action);
+        json_decref(data);
+        taken++;
+    }
+    size_t total = json_array_size(s->samples);
+    if (taken < LEAK_SAMPLES || !total) return NULL;
+    double *values = calloc(total, sizeof(double));
+    if (!values) return NULL;
+    json_t *last = json_array_get(s->samples, total - 1);
+    const char *owner = str(last, "leak_owner_id", "");
+    const char *keys[] = {"detached_views", "live_views"};
+    json_t *observed = json_pack("{s:I,s:I}", "samples", (json_int_t)total, "sweep_samples", (json_int_t)taken);
+    bool found = false;
+    for (size_t k = 0; k < COUNT(keys) && !found; k++) {
+        size_t n = 0;
+        if (!series(s->samples, keys[k], values, &n)) continue;
+        ScryTrendResult trend;
+        ScryFinding f;
+        if (!scry_stats_detect_resource_leak(keys[k], values, n, 0.05, 0.8, &trend, &f)) continue;
+        PUT(observed, keys[k], json_pack("{s:f,s:f,s:b}", "slope", trend.theil_sen_slope,
+                                         "p_value", trend.p_value_two_sided, "increasing", trend.significant_increasing));
+        if (f.code != SCRY_DEFECT_RESOURCE_LEAK) continue;
+        found = true;
+        f.action_id = s->last_action ? s->last_action : a->id;
+        COPY(f.target_id, owner);
+        char summary[SCRY_MAX_TEXT];
+        snprintf(summary, sizeof(summary), "RESOURCE_LEAK %s: %s grows %.2f per sample over %zu samples (p=%.3g)",
+                 *owner ? owner : "unknown owner", keys[k], trend.theil_sen_slope, n, trend.p_value_two_sided);
+        COPY(f.summary, summary);
+        add_finding(s, &f, NULL);
+    }
+    free(values);
+    return observed;
+}
+
+static json_t *sanitizers(Action *a, uint64_t end) {
+    Session *s = a->s;
+    json_t *data = metrics(a, "sanitizers", (end - scry_monotonic_ns()) / NS_PER_MS);
+    if (!data) return NULL;
+    json_int_t reported_by_probe = integer(data, "main_thread_violations", -1);
+    History *h = s->history;
+    json_int_t known = 0;
+    uint64_t start = h->finding_count > FINDING_CAP ? h->finding_count - FINDING_CAP : 0;
+    for (uint64_t n = start; n < h->finding_count; n++)
+        if (h->findings[n % FINDING_CAP].code == SCRY_DEFECT_MAIN_THREAD_VIOLATION) known++;
+    if (reported_by_probe > known) {
+        ScryFinding f = {.code = SCRY_DEFECT_MAIN_THREAD_VIOLATION, .severity = SCRY_SEVERITY_FAIL,
+                         .action_id = s->last_action ? s->last_action : a->id,
+                         .measured_value = (double)reported_by_probe, .threshold_value = 0};
+        snprintf(f.summary, sizeof(f.summary),
+                 "MAIN_THREAD_VIOLATION %lld AppKit mutations off the main thread (%lld already attributed)",
+                 (long long)reported_by_probe, (long long)known);
+        add_finding(s, &f, NULL);
+    }
+    return data;
+}
+
+static json_t *strings(Action *a) {
+    Session *s = a->s;
+    Image img = {0};
+    json_t *meta = snapshot_frame(a, &img, "strings");
+    if (!meta) return NULL;
+    const ScryFrameView *v = &img.view;
+    double scale = v->backing_scale, area = (double)v->width * v->height;
+    ScryRect *boxes = calloc(s->live.count + 1, sizeof(*boxes));
+    size_t n = 0, visible = 0;
+    for (size_t i = 0; boxes && i < s->live.count; i++) {
+        const ScryElementSnapshot *e = &s->live.items[i];
+        if (!e->visible || e->frame_pt.w <= 0 || e->frame_pt.h <= 0) continue;
+        visible++;
+        ScryRect r = {(e->frame_pt.x - 2) * scale, (e->frame_pt.y - 2) * scale,
+                      (e->frame_pt.w + 4) * scale, (e->frame_pt.h + 4) * scale};
+        if (r.w * r.h >= 0.9 * area) continue;
+        boxes[n++] = r;
+    }
+    ScryInkConfig cfg = scry_ink_default_config();
+    ScryUnlabeledInkResult res;
+    ScryFinding f;
+    json_t *observed = NULL;
+    if (boxes && scry_spatial_detect_unlabeled_ink(v, boxes, n, &cfg, &res, &f)) {
+        observed = json_pack("{s:I,s:I,s:I,s:O}", "visible_elements", (json_int_t)visible,
+                             "unlabeled_regions", (json_int_t)res.unlabeled_region_count,
+                             "unlabeled_ink_px", (json_int_t)res.unlabeled_ink_pixels, "frame", meta);
+        if (f.code == SCRY_DEFECT_UNLABELED_INK) {
+            f.action_id = a->id;
+            f.region_pt = (ScryRect){res.largest_unlabeled_px.x / scale, res.largest_unlabeled_px.y / scale,
+                                     res.largest_unlabeled_px.w / scale, res.largest_unlabeled_px.h / scale};
+            add_finding(s, &f, NULL);
         }
     }
-    snprintf(a->summary, sizeof(a->summary), "matrix: %zu probe-confirmed variants", json_array_size(cells));
+    free(boxes);
+    image_release(&img);
+    json_decref(meta);
+    return observed;
+}
+
+static json_t *energy(Action *a, uint64_t end) {
+    Image images[ENERGY_FRAMES] = {0};
+    ScryFrameView views[ENERGY_FRAMES];
+    size_t count = 0;
+    for (size_t i = 0; i < ENERGY_FRAMES && scry_monotonic_ns() < end && !a->error; i++) {
+        if (i) wait_ms(a->s, 100);
+        json_t *meta = snapshot_frame(a, &images[count], "energy");
+        if (!meta) break;
+        json_decref(meta);
+        views[count] = images[count].view;
+        count++;
+    }
+    json_t *observed = NULL;
+    ScryEnergyConfig cfg = scry_energy_default_config();
+    ScryEnergySummary summary;
+    ScryFinding f;
+    if (count == ENERGY_FRAMES &&
+        scry_temporal_analyze_energy(views, count, 0, true, &cfg, NULL, 0, NULL, 0, &summary, &f)) {
+        observed = json_pack("{s:I,s:f,s:f,s:b,s:I}", "frames", (json_int_t)count, "peak_energy",
+                             summary.peak_energy, "mean_energy", summary.mean_energy, "quiescent",
+                             summary.is_quiescent, "churn_frames", (json_int_t)summary.churn_frame_count);
+        if (summary.has_uncommanded_churn && f.code) {
+            f.action_id = a->id;
+            add_finding(a->s, &f, NULL);
+        }
+    }
+    for (size_t i = 0; i < ENERGY_FRAMES; i++) image_release(&images[i]);
+    return observed;
 }
 
 static void sweep(Action *a) {
@@ -324,29 +666,23 @@ static void sweep(Action *a) {
             json_array_append(gaps, v);
             continue;
         }
+        json_t *result = NULL;
         if (eq(axis, "visual")) {
-            json_t *frame = capture(a, NULL);
-            if (frame) PUT(observed, axis, frame);
-            analyze(a, &a->s->live, NULL);
-        } else if (eq(axis, "strings")) {
-            size_t visible = 0;
-            for (size_t j = 0; j < a->s->live.count; j++) {
-                const ScryElementSnapshot *e = &a->s->live.items[j];
-                if (!e->visible) continue;
-                visible++;
-                if (eq(e->role, "AXButton") && !e->title[0] && !e->value[0])
-                    defect(a, SCRY_DEFECT_UNLABELED_INK, SCRY_SEVERITY_WARN, e, "Visible button has no title or value");
-            }
-            PUT(observed, axis, json_pack("{s:I}", "visible_elements", (json_int_t)visible));
-        } else {
-            json_t *params = json_pack("{s:s,s:I}", "axis", axis, "budget_ms", (json_int_t)((end - now) / NS_PER_MS));
-            json_t *metrics = probe_call(a, SCRY_PROBE_OP_METRICS, params);
-            json_decref(params);
-            if (metrics && eq(str(metrics, "axis", NULL), axis) && flag(metrics, "checked"))
-                json_object_set(observed, axis, metrics);
-            json_decref(metrics);
-        }
-        if (!GET(observed, axis)) json_array_append(gaps, v);
+            Image img = {0};
+            int64_t window = 0;
+            json_t *frame = a->s->look == UNSUPPORTED ? NULL : look(a, NULL, &img, &window);
+            if (frame) {
+                analyze_frame(a, &img.view, window, false);
+                result = frame;
+            } else forgive(a, axis);
+            image_release(&img);
+        } else if (eq(axis, "strings")) result = strings(a);
+        else if (eq(axis, "leaks")) result = leaks(a, end);
+        else if (eq(axis, "energy")) result = energy(a, end);
+        else if (eq(axis, "sanitizers")) result = sanitizers(a, end);
+        else result = metrics(a, axis, (end - now) / NS_PER_MS);
+        if (result) PUT(observed, axis, result);
+        else json_array_append(gaps, v);
     }
     json_decref(list);
     if (json_array_size(gaps)) reject(a, "SWEEP_INCOMPLETE", "Probe or budget did not cover all requested axes");

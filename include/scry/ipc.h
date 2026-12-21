@@ -22,6 +22,10 @@
 #define SCRY_ENV_SESSION_TTL_MS "SCRY_SESSION_TTL_MS"
 #define SCRY_ENV_HANDSHAKE_TIMEOUT_MS "SCRY_HANDSHAKE_TIMEOUT_MS"
 #define SCRY_ENV_DOCTOR_NO_FRAMEWORKS "SCRY_DOCTOR_NO_FRAMEWORKS"
+#define SCRY_ENV_PROBE_EVIDENCE_DIR "SCRY_PROBE_EVIDENCE_DIR"
+#define SCRY_ENV_SESSION "SCRY_SESSION"
+#define SCRY_ENV_GLASS_BIN "SCRY_GLASS_BIN"
+#define SCRY_PROBE_DYLIB_NONE "none"
 
 #define SCRY_DEFAULT_SESSION_NAME "default"
 #define SCRY_DEFAULT_SESSION_TTL_MS 1800000ULL
@@ -53,15 +57,32 @@
 
 typedef struct {
     char ref[SCRY_MAX_REF];
+    char parent_ref[SCRY_MAX_REF];
     uint32_t generation;
+    int64_t window_number;
     char semantic_locator[SCRY_MAX_LOCATOR];
     char role[SCRY_MAX_ROLE];
+    char class_name[SCRY_MAX_ROLE];
     char title[SCRY_MAX_TEXT];
     char identifier[SCRY_MAX_ID];
+    char object_id[SCRY_MAX_ID];
     char value[SCRY_MAX_TEXT];
+    char tooltip[SCRY_MAX_TEXT];
     char owning_ivar[SCRY_MAX_IVAR];
     char source_loc[SCRY_MAX_ID];
     ScryRect frame_pt;
+    ScryRect clip_frame;
+    double font_size_pt;
+    double corner_radius_pt;
+    double rasterization_scale;
+    double text_extent_h_pt;
+    bool clips_to_bounds;
+    bool is_text;
+    bool is_truncated;
+    bool is_hairline;
+    bool is_container;
+    bool is_selected;
+    bool layer_rasterizes;
     bool enabled;
     bool visible;
     bool focused;
@@ -88,6 +109,8 @@ typedef struct {
     double flow_dx;
     double flow_dy;
     bool computed_by_core;
+    bool perceptual_valid;
+    bool flow_valid;
 } ScryDiffMetrics;
 
 typedef struct {
@@ -132,12 +155,12 @@ void scry_oracle_register_hooks(const ScryOracleHooks *hooks);
 const ScryOracleHooks *scry_oracle_get_hooks(void);
 const ScryOracleHooks *scry_oracle_builtin_hooks(void);
 
-const char *scry_stage_name(ScryStage stage);
+const char *scry_ipc_stage_name(ScryStage stage);
 const char *scry_stage_host_name(ScryStage stage);
-const char *scry_input_path_name(ScryInputPath path);
-const char *scry_capture_path_name(ScryCapturePath path);
-const char *scry_time_source_name(ScryTimeSource src);
-const char *scry_severity_name(ScrySeverity sev);
+const char *scry_ipc_input_path_name(ScryInputPath path);
+const char *scry_ipc_capture_path_name(ScryCapturePath path);
+const char *scry_ipc_time_source_name(ScryTimeSource src);
+const char *scry_ipc_severity_name(ScrySeverity sev);
 const char *scry_defect_name(ScryDefectCode code);
 ScryDefectCode scry_defect_from_name(const char *name);
 int scry_format_cap_mask(uint32_t mask, char *buf, size_t buf_size);
