@@ -84,8 +84,8 @@ static int clock_command(Action *a) {
         return -1;
     }
     PUT(a->data, "probe", reply);
+    set_time_source(a->s, flag(clock, "frozen") ? SCRY_TIME_VIRTUAL : SCRY_TIME_WALL);
     observe(a->s, SCRY_CAP_SCHEDULE);
-    a->s->ledger.time_source = flag(clock, "frozen") ? SCRY_TIME_VIRTUAL : SCRY_TIME_WALL;
     return 0;
 }
 

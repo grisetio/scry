@@ -213,6 +213,9 @@ static bool valid_sandbox(const char *s) {
 static int parse_action_selector(const char *arg, json_t *args, char *err, size_t err_size) {
     if (!arg || strcmp(arg, "last") == 0) {
         json_object_set_new(args, "action", json_string("last"));
+        if (arg) {
+            json_object_set_new(args, "selector_explicit", json_true());
+        }
         return 0;
     }
     int64_t id = 0;

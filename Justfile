@@ -36,9 +36,11 @@ build *args:
     }
     run_step "libscry_core" make -C "$root/src/core" lib
     run_step "libscry_probe" make -C "$root/src/probe" all verify-macho
+    run_step "scry-glassd" make -C "$root/src/glass" all verify-macho
+    run_step "scry-vmd" make -C "$root/src/vm" all verify-macho
     run_step "scryd and scry" make -C "$root/src/cli" all
     if [[ "$verbose" -eq 0 ]]; then
-        printf 'build: ok (libscry_core.a, libscry_probe.dylib, libscry_probe.a, scryd, scry)\n'
+        printf 'build: ok (libscry_core.a, libscry_probe.dylib, libscry_probe.a, scry-glassd, scry-vmd, scryd, scry)\n'
     fi
 
 [doc("Format Nix files")]
@@ -119,6 +121,20 @@ test-cli *args:
     fi
     PYTHONDONTWRITEBYTECODE=1 SCRY_DOCTOR_NO_FRAMEWORKS=1 python3 -I "$root/tests/cli/run_tests.py" --build "$root/build" ${@+"$@"}
 
+[doc("Run glass and VM driver tests (--unit, --host-check, --verbose)")]
+[positional-arguments]
+test-glass *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec '{{justfile_directory()}}/tests/glass/run_tests.sh' ${@+"$@"}
+
+[doc("Run glass and VM host capability doctor")]
+[positional-arguments]
+glass-doctor *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec '{{justfile_directory()}}/tests/glass/run_tests.sh' --host-check ${@+"$@"}
+
 [doc("Run calibration validation suite")]
 [positional-arguments]
 test-calibration *args:
@@ -172,4 +188,5 @@ test *args:
     just --justfile '{{justfile()}}' test-core ${verbose_args[@]+"${verbose_args[@]}"}
     just --justfile '{{justfile()}}' test-probe --unit ${verbose_args[@]+"${verbose_args[@]}"}
     just --justfile '{{justfile()}}' test-cli ${verbose_args[@]+"${verbose_args[@]}"}
+    just --justfile '{{justfile()}}' test-glass --unit ${verbose_args[@]+"${verbose_args[@]}"}
     just --justfile '{{justfile()}}' test-calibration --static-only ${verbose_args[@]+"${verbose_args[@]}"}

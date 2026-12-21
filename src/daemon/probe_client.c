@@ -1,6 +1,7 @@
 #include "daemon.h"
 
 #include <sys/socket.h>
+#include <sys/un.h>
 
 void probe_disconnect(Session *s) {
     if (s->probe >= 0) close(s->probe);
@@ -38,7 +39,7 @@ static int ready(Session *s, int fd, short events, uint64_t deadline) {
     for (;;) {
         int rc = wait_ready(fd, events, deadline);
         if (rc) return rc;
-        if (child_exited(s)) return -1;
+        if (child_exited(s) || glass_exited(s)) return -1;
         session_tick(s);
     }
 }
@@ -47,7 +48,8 @@ bool probe_hello(Action *a, int listener) {
     Session *s = a->s;
     uint64_t deadline = scry_monotonic_ns() + (uint64_t)s->timeout_ms * NS_PER_MS;
     json_t *frame = NULL;
-    while (!child_exited(s)) {
+    bool had_glass = s->glass_pid > 0;
+    while (!child_exited(s) && !(had_glass && (s->glass_pid <= 0 || glass_exited(s)))) {
         int fd = s->probe < 0 ? listener : s->probe;
         if (ready(s, fd, POLLIN, deadline) < 0) break;
         if (s->probe < 0) {
@@ -61,7 +63,15 @@ bool probe_hello(Action *a, int listener) {
         const char *host = str(frame, "host", "local");
         json_int_t caps = integer(frame, "capabilities", -1);
         json_int_t hz = integer(frame, "nominal_hz", -1);
-        if (rc != 1 || integer(frame, "v", 0) != SCRY_IPC_VERSION ||
+        bool glass_peer_ok = true;
+        if (had_glass) {
+            pid_t peer_pid = 0;
+            socklen_t peer_len = sizeof(peer_pid);
+            if (getsockopt(s->probe, SOL_LOCAL, LOCAL_PEERPID, &peer_pid, &peer_len) != 0 ||
+                peer_pid != s->glass_pid || integer(frame, "glass_pid", -1) != (json_int_t)s->glass_pid)
+                glass_peer_ok = false;
+        }
+        if (rc != 1 || !glass_peer_ok || integer(frame, "v", 0) != SCRY_IPC_VERSION ||
             !eq(str(frame, "type", ""), "hello") ||
             (GET(frame, "protocol") && !eq(str(frame, "protocol", NULL), SCRY_PROBE_PROTOCOL_NAME)) ||
             integer(frame, "pid", -1) != s->pid || !str(frame, "bundle_id", NULL) ||
@@ -78,13 +88,21 @@ bool probe_hello(Action *a, int listener) {
         *l = (ScryFidelityLedger){.time_source = SCRY_TIME_WALL};
         if (eq(stage, "glass")) {
             l->stage = eq(str(frame, "host", "local"), "vm") ? SCRY_STAGE_GLASS_VM : SCRY_STAGE_GLASS_HOST;
+            l->input_path = SCRY_INPUT_HID;
+            l->capture_path = hz >= 120 ? SCRY_CAPTURE_DISPLAY_120 : SCRY_CAPTURE_DISPLAY_60;
         }
         l->backing_scale = number(frame, "backing_scale", 1);
         l->nominal_hz = (uint32_t)integer(frame, "nominal_hz", 0);
         s->advertised = (uint32_t)caps;
+        reconcile_glass_fidelity(s, GET(frame, "fidelity"));
         return true;
     }
-    if (child_exited(s)) reject(a, "TARGET_EXITED", "Target exited before probe hello");
+    if (had_glass && s->glass_pid <= 0) {
+        json_t *tail = read_tail(s->glass_log);
+        const char *msg = json_string_value(tail);
+        reject(a, "STAGE_UNAVAILABLE", "scry-glassd exited before hello: %s", msg && *msg ? msg : "glass backend exited");
+        json_decref(tail);
+    } else if (child_exited(s)) reject(a, "TARGET_EXITED", "Target exited before probe hello");
     else reject(a, "HANDSHAKE_TIMEOUT", "No probe hello within %d ms", s->timeout_ms);
     return false;
 }
@@ -149,8 +167,13 @@ json_t *probe_optional(Action *a, const char *op, json_t *params) {
 }
 
 json_t *probe_call(Action *a, const char *op, json_t *params) {
+    return probe_call_timeout(a, op, params, a->s->timeout_ms);
+}
+
+json_t *probe_call_timeout(Action *a, const char *op, json_t *params, int timeout_ms) {
     Session *s = a->s;
-    uint64_t deadline = scry_monotonic_ns() + (uint64_t)s->timeout_ms * NS_PER_MS;
+    int budget = timeout_ms > 0 ? timeout_ms : s->timeout_ms;
+    uint64_t deadline = scry_monotonic_ns() + (uint64_t)budget * NS_PER_MS;
     json_t *empty = params ? NULL : json_object();
     bool sent = s->probe >= 0 && send_request(s, a->id, op, params ? params : empty, deadline);
     json_decref(empty);
@@ -183,6 +206,7 @@ json_t *probe_call(Action *a, const char *op, json_t *params) {
             reject(a, "PROBE_PROTOCOL", "Invalid data in %s reply", op);
         } else {
             result = json_is_object(GET(frame, "data")) ? json_incref(GET(frame, "data")) : json_object();
+            reconcile_glass_fidelity(s, GET(result, "fidelity"));
         }
         json_decref(frame);
         return result;

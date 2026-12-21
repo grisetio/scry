@@ -23,13 +23,42 @@ static json_t *capabilities(uint32_t mask) {
     return values;
 }
 
+static const uint32_t GLASS_ONLY_CAPS =
+    SCRY_CAP_COMPOSITED_GLASS | SCRY_CAP_LIVE_BACKDROP | SCRY_CAP_HID_ROUTING |
+    SCRY_CAP_REAL_POPOVER | SCRY_CAP_STATUSBAR | SCRY_CAP_PROMOTION_120HZ;
+
+static const uint32_t WALL_ONLY_GLASS_CAPS =
+    SCRY_CAP_COMPOSITED_GLASS | SCRY_CAP_LIVE_BACKDROP | SCRY_CAP_PROMOTION_120HZ;
+
 void observe(Session *s, uint32_t mask) {
+    if (s->ledger.stage == SCRY_STAGE_LAYOUT) mask &= ~GLASS_ONLY_CAPS;
+    if (s->ledger.time_source == SCRY_TIME_VIRTUAL) mask &= ~WALL_ONLY_GLASS_CAPS;
     s->ledger.verified_mask |= mask & s->advertised;
+}
+
+void set_time_source(Session *s, ScryTimeSource src) {
+    s->ledger.time_source = src;
+    if (src == SCRY_TIME_VIRTUAL) s->ledger.verified_mask &= ~WALL_ONLY_GLASS_CAPS;
+}
+
+void reconcile_glass_fidelity(Session *s, json_t *fid) {
+    if (s->ledger.stage == SCRY_STAGE_LAYOUT || !json_is_object(fid)) return;
+    const char *ts = str(fid, "time", NULL);
+    if (eq(ts, "virtual")) set_time_source(s, SCRY_TIME_VIRTUAL);
+    else if (eq(ts, "wall")) set_time_source(s, SCRY_TIME_WALL);
+    json_t *vm = GET(fid, "verified_mask");
+    if (!json_is_integer(vm)) return;
+    json_int_t raw = json_integer_value(vm);
+    if (raw < 0 || raw > UINT32_MAX) return;
+    uint32_t glass_bits = (uint32_t)raw & GLASS_ONLY_CAPS & s->advertised;
+    if (s->ledger.time_source == SCRY_TIME_VIRTUAL) glass_bits &= ~WALL_ONLY_GLASS_CAPS;
+    s->ledger.verified_mask = (s->ledger.verified_mask & ~GLASS_ONLY_CAPS) | glass_bits;
 }
 
 json_t *fidelity(Session *s) {
     ScryFidelityLedger l = s->ledger;
     if (s->state != RUNNING) l.verified_mask = 0;
+    if (l.time_source == SCRY_TIME_VIRTUAL) l.verified_mask &= ~WALL_ONLY_GLASS_CAPS;
     l.unverified_mask = ((SCRY_CAP_PROMOTION_120HZ << 1) - 1u) & ~l.verified_mask;
     char stamp[SCRY_MAX_TEXT];
     scry_format_fidelity_stamp(&l, NULL, stamp, sizeof(stamp));
@@ -42,15 +71,19 @@ json_t *fidelity(Session *s) {
         "unverified", capabilities(l.unverified_mask), "stamp", stamp);
     PUT(ledger, "advertised_mask", json_integer(s->advertised));
     const char *proof[] = {"positive element bounds in see", "accessibility role in see", "ca.commit event",
-        "clock acknowledgement or timer event", "decoded layer capture", NULL, NULL, NULL, NULL, NULL,
-        "modal event", NULL};
+        "clock acknowledgement or timer event", "decoded layer capture",
+        "WindowServer SCStream display capture", "SCStream display capture with live backdrop",
+        "session event tap observed synthetic HID event", "live AXPopover in SCStream capture region",
+        "live status bar item in SCStream capture region", "modal event",
+        "measured SCStream displayTime median <= 10.5ms"};
     json_t *claims = json_object();
     for (size_t i = 0; i < COUNT(proof); i++) {
         uint32_t bit = 1u << i;
         char name[64];
         if (scry_format_cap_mask(bit, name, sizeof(name)) < 0) continue;
+        bool glass_only = (bit & GLASS_ONLY_CAPS) != 0;
         bool seen = (l.verified_mask & bit) != 0;
-        const char *gap = !proof[i] ? "requires independent glass backend evidence" :
+        const char *gap = (glass_only && l.stage == SCRY_STAGE_LAYOUT) ? "requires independent glass backend evidence" :
             s->state != RUNNING ? "no running probe" : !(s->advertised & bit) ? "not advertised by probe" :
             "advertised but not observed";
         PUT(claims, name, json_pack("{s:b,s:s,s:s}", "verified", seen, "evidence", seen ? proof[i] : "",

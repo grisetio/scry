@@ -365,16 +365,61 @@ static bool identical(const ScryFrameView *a, const ScryFrameView *b) {
 
 static void film(Action *a) {
     Session *s = a->s;
+    bool has_action_arg = GET(a->args, "action_id") != NULL || flag(a->args, "selector_explicit");
     uint64_t id = (uint64_t)integer(a->args, "action_id", (json_int_t)s->last_action);
     char key[32];
     snprintf(key, sizeof(key), "%llu", (unsigned long long)id);
     json_t *stored = GET(s->films, key);
-    if (!stored || GET(a->args, "world") || GET(a->args, "stage")) replay_film(a, id);
-    else json_object_set(a->data, "frames", stored);
+    bool continuous = false;
+    bool live_glass = false;
+    bool want_live = s->ledger.stage != SCRY_STAGE_LAYOUT && !has_action_arg &&
+                     !GET(a->args, "world") && !GET(a->args, "stage") &&
+                     (!stored || GET(a->args, "duration_ms") || GET(a->args, "max_frames"));
+    if (want_live) {
+        json_t *params = json_object();
+        json_int_t dur = integer(a->args, "duration_ms", 1000);
+        if (dur < 0) dur = 0;
+        if (dur > 10000) dur = 10000;
+        if (GET(a->args, "duration_ms")) json_object_set(params, "duration_ms", GET(a->args, "duration_ms"));
+        if (GET(a->args, "max_frames")) json_object_set(params, "max_frames", GET(a->args, "max_frames"));
+        int burst_timeout = s->timeout_ms > INT_MAX - 15000 ? INT_MAX : s->timeout_ms + (int)dur + 5000;
+        json_t *burst = probe_call_timeout(a, SCRY_PROBE_OP_FILM, params, burst_timeout);
+        json_decref(params);
+        if (!burst) {
+            const char *code = str(a->error, "code", "");
+            if (eq(code, "UNSUPPORTED") || eq(code, "UNKNOWN_OP") || eq(code, "NOT_SUPPORTED") ||
+                eq(code, "UNSUPPORTED_OPERATION")) {
+                json_decref(a->error);
+                a->error = NULL;
+            } else return;
+        } else {
+            live_glass = true;
+            id = a->id;
+            snprintf(key, sizeof(key), "%llu", (unsigned long long)id);
+            continuous = flag(burst, "continuous");
+            PUT(a->data, "live_capture", json_true());
+            if (json_is_array(GET(burst, "frames"))) json_object_set(a->data, "frames", GET(burst, "frames"));
+            const char *meta_keys[] = {"manifest_path", "dropped_frames", "idle_frames", "gap_detected",
+                                       "max_gap_ms", "gap_limit_ms", "span_ms", "duration_ms",
+                                       "promotion_120hz_measured", "median_interval_ms", "stream_stop_error"};
+            for (size_t k = 0; k < COUNT(meta_keys); k++) {
+                if (GET(burst, meta_keys[k])) json_object_set(a->data, meta_keys[k], GET(burst, meta_keys[k]));
+            }
+            json_decref(burst);
+            if (json_array_size(GET(a->data, "frames")) < 2) {
+                reject(a, "NO_FILM", "Glass film burst returned fewer than 2 frames");
+                return;
+            }
+        }
+    }
+    if (!live_glass) {
+        if (!stored || GET(a->args, "world") || GET(a->args, "stage")) replay_film(a, id);
+        else json_object_set(a->data, "frames", stored);
+    }
     json_t *frames = GET(a->data, "frames");
     if (a->error) return;
     size_t count = json_array_size(frames);
-    if (count < 2 || count > 64) {
+    if (count < 2 || count > 240) {
         reject(a, "NO_FILM", "No recording with at least a before and after frame");
         return;
     }
@@ -397,9 +442,10 @@ static void film(Action *a) {
             run = 1;
         }
         PUT(a->data, "action_id", json_integer((json_int_t)id));
-        PUT(a->data, "continuous", json_false());
-        snprintf(a->summary, sizeof(a->summary), "film: %zu captured frames in %zu runs; unsampled frames unobserved",
-                 count, json_array_size(runs));
+        PUT(a->data, "continuous", json_boolean(continuous));
+        snprintf(a->summary, sizeof(a->summary), "film: %zu %s frames in %zu runs%s",
+                 count, continuous ? "continuous" : "captured", json_array_size(runs),
+                 continuous ? "" : "; unsampled frames unobserved");
         PUT(a->data, "runs", runs);
         const ScryOracleHooks *hooks = scry_oracle_get_hooks();
         char path[SCRY_MAX_PATH];

@@ -117,24 +117,97 @@
         '';
       };
 
+      scry_glass = pkgs.stdenv.mkDerivation {
+        pname = "scry-glassd";
+        version = "0.1.0";
+        src = self;
+        buildInputs =
+          darwinSdkInputs
+          ++ [
+            pkgs.jansson
+          ];
+        buildPhase = ''
+          runHook preBuild
+          make -C src/glass all
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          make -C src/glass verify-macho verify-core-pure
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin" "$out/lib" "$out/include/scry"
+          install -m 0755 src/glass/build/scry-glassd "$out/bin/scry-glassd"
+          install -m 0644 src/glass/build/libscry_glass_core.a "$out/lib/libscry_glass_core.a"
+          install -m 0644 include/scry/glass.h "$out/include/scry/glass.h"
+          runHook postInstall
+        '';
+      };
+
+      scry_vm = pkgs.stdenv.mkDerivation {
+        pname = "scry-vmd";
+        version = "0.1.0";
+        src = self;
+        dontStrip = true;
+        nativeBuildInputs = [
+          pkgs.darwin.sigtool
+        ];
+        buildInputs =
+          darwinSdkInputs
+          ++ [
+            pkgs.jansson
+          ];
+        buildPhase = ''
+          runHook preBuild
+          make -C src/vm all
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          make -C src/vm verify-macho
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin" "$out/lib" "$out/share/scry"
+          install -m 0755 src/vm/build/scry-vmd "$out/bin/scry-vmd"
+          install -m 0644 src/vm/build/libscry_vm_core.a "$out/lib/libscry_vm_core.a"
+          install -m 0644 src/vm/scry-vmd.entitlements "$out/share/scry/scry-vmd.entitlements"
+          runHook postInstall
+        '';
+        postFixup = ''
+          codesign --force --sign - --entitlements src/vm/scry-vmd.entitlements "$out/bin/scry-vmd"
+        '';
+      };
+
       default = pkgs.symlinkJoin {
         name = "scry-0.1.0";
         paths = [
           scry
           scryd
+          scry_glass
+          scry_vm
           libscry_probe
           libscry_core
         ];
         postBuild = ''
-          rm -f "$out/bin/scry" "$out/bin/scryd"
+          rm -f "$out/bin/scry" "$out/bin/scryd" "$out/bin/scry-glassd" "$out/bin/scry-vmd"
           install -m 0755 "${scry}/bin/scry" "$out/bin/scry"
           install -m 0755 "${scryd}/bin/scryd" "$out/bin/scryd"
+          install -m 0755 "${scry_glass}/bin/scry-glassd" "$out/bin/scry-glassd"
+          install -m 0755 "${scry_vm}/bin/scry-vmd" "$out/bin/scry-vmd"
         '';
       };
     in {
       inherit
         libscry_core
         libscry_probe
+        scry_glass
+        scry_vm
         scryd
         scry
         default
@@ -212,6 +285,32 @@
         checkPhase = ''
           runHook preCheck
           HOME="$TMPDIR" PYTHONDONTWRITEBYTECODE=1 SCRY_DOCTOR_NO_FRAMEWORKS=1 python3 -I tests/cli/run_tests.py --build "$PWD/build"
+          runHook postCheck
+        '';
+        installPhase = ''
+          touch "$out"
+        '';
+      };
+
+      glass-unit-tests = pkgs.stdenv.mkDerivation {
+        name = "scry-glass-unit-tests";
+        src = self;
+        buildInputs =
+          darwinSdkInputs
+          ++ [
+            pkgs.jansson
+          ];
+        buildPhase = ''
+          runHook preBuild
+          make -C tests/glass unit
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          ./tests/glass/build/test_glass_unit
+          ./tests/glass/build/test_fidelity_conformance
+          ./tests/glass/build/test_vm_unit
           runHook postCheck
         '';
         installPhase = ''

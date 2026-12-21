@@ -38,7 +38,13 @@ void session_stop(Session *s, State state) {
     s->state = state;
     if (was_running && state != CRASHED) probe_quit(s);
     probe_disconnect(s);
+    terminate_glass(s);
     terminate_target(s);
+    if (*s->glass_socket) {
+        scry_ipc_cleanup_socket(s->glass_socket, s->glass_link);
+        s->glass_socket[0] = s->glass_link[0] = 0;
+    }
+    s->glass_log[0] = 0;
     if (*s->socket) {
         scry_ipc_cleanup_socket(s->socket, s->link);
         s->socket[0] = s->link[0] = 0;
@@ -239,7 +245,7 @@ bool session_start(Action *a, json_t *options, json_t *initial) {
             json_t *params = json_pack("{s:s,s:s,s:O}", "action", "freeze", "op", "freeze", "clock", clock);
             json_t *reply = probe_call(a, SCRY_PROBE_OP_CLOCK, params);
             if (reply) {
-                s->ledger.time_source = SCRY_TIME_VIRTUAL;
+                set_time_source(s, SCRY_TIME_VIRTUAL);
                 observe(s, SCRY_CAP_SCHEDULE);
             }
             json_decref(reply);
@@ -268,17 +274,6 @@ bool session_start(Action *a, json_t *options, json_t *initial) {
     return true;
 }
 
-static bool stage_supported(Session *s, const char *stage) {
-    if (eq(stage, "layout")) return true;
-    if (eq(str(s->hello, "stage", ""), stage) || flag(s->hello, "stage_switch")) return true;
-    size_t i;
-    json_t *value;
-    json_array_foreach(GET(s->hello, "stages"), i, value) {
-        if (eq(json_string_value(value), stage)) return true;
-    }
-    return false;
-}
-
 static void start_command(Action *a) {
     Session *s = a->s;
     bool opening = eq(a->cmd, "open"), switching = eq(a->cmd, "stage");
@@ -305,25 +300,23 @@ static void start_command(Action *a) {
         attach_status(a);
         return;
     }
-    char glassd[SCRY_MAX_PATH] = "";
-    bool backend = eq(stage, "glass") && eq(host, "local") && resolve_glassd(glassd);
-    if ((eq(stage, "glass") && !backend && (opening || !stage_supported(s, stage))) ||
-        (eq(stage, "layout") && !eq(host, "local"))) {
-        reject(a, "STAGE_UNAVAILABLE", "%s/%s is unavailable: no %s backend (set %s or install it beside scryd)",
-               stage, host, eq(host, "vm") ? "scry-vmd" : "scry-glassd", SCRY_ENV_GLASS_BIN);
-        return;
-    }
-    if (eq(a->cmd, "reload") && !build_target(a, str(a->args, "build", NULL))) return;
-    bool restore = switching || (!opening && flag(a->args, "replay"));
-    if (restore && !journal_valid(s->journal)) {
-        reject(a, "INVALID_CHECK", "Replay needs mutations with stable locators and valid expectations");
-        return;
-    }
     json_t *options = json_deep_copy(opening ? a->args : s->options);
     PUT(options, "stage", json_string(stage));
     PUT(options, "host", json_string(host));
-    if (backend) PUT(options, "glass_bin", json_string(glassd));
-    else json_object_del(options, "glass_bin");
+    if (!validate_stage_backend(a, options)) {
+        json_decref(options);
+        return;
+    }
+    if (eq(a->cmd, "reload") && !build_target(a, str(a->args, "build", NULL))) {
+        json_decref(options);
+        return;
+    }
+    bool restore = switching || (!opening && flag(a->args, "replay"));
+    if (restore && !journal_valid(s->journal)) {
+        json_decref(options);
+        reject(a, "INVALID_CHECK", "Replay needs mutations with stable locators and valid expectations");
+        return;
+    }
     json_t *initial = opening ? NULL : restore || !s->world ? json_incref(s->initial) :
                       scry_world_export_frozen(s->world);
     bool started = session_start(a, options, initial);

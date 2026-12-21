@@ -135,6 +135,29 @@ int scry_cli_find_artifact(
     return -1;
 }
 
+static int find_repo_artifact(const char *rel_path, bool require_executable, char *out_path, size_t out_size) {
+    char dir[SCRY_MAX_PATH];
+    if (!rel_path || !*rel_path || scry_cli_resolve_self_dir(dir, sizeof(dir)) != 0) {
+        return -1;
+    }
+    for (int depth = 0; depth < 8; depth++) {
+        char cand[SCRY_MAX_PATH];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", dir, rel_path);
+        if (n > 0 && (size_t)n < sizeof(cand) && file_ok(cand, require_executable)) {
+            char canon[PATH_MAX];
+            const char *src = realpath(cand, canon) ? canon : cand;
+            int w = snprintf(out_path, out_size, "%s", src);
+            return (w < 0 || (size_t)w >= out_size) ? -1 : 0;
+        }
+        char *slash = strrchr(dir, '/');
+        if (!slash || slash == dir) {
+            break;
+        }
+        *slash = '\0';
+    }
+    return -1;
+}
+
 static void read_sysctl_str(const char *name, char *buf, size_t size, const char *fallback) {
     size_t len = size;
     if (sysctlbyname(name, buf, &len, NULL, 0) == 0 && len > 0) {
@@ -239,9 +262,12 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
 
     bool has_scry = (scry_cli_resolve_self_path(path_scry, sizeof(path_scry)) == 0);
     bool has_scryd = (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, true, path_scryd, sizeof(path_scryd)) == 0);
-    bool has_probe = (scry_cli_find_artifact(SCRY_ENV_PROBE_DYLIB, "libscry_probe.dylib", false, true, path_probe, sizeof(path_probe)) == 0);
-    bool has_glassd = (scry_cli_find_artifact(NULL, "scry-glassd", true, true, path_glassd, sizeof(path_glassd)) == 0);
-    bool has_vmd = (scry_cli_find_artifact(NULL, "scry-vmd", true, true, path_vmd, sizeof(path_vmd)) == 0);
+    bool has_probe = (scry_cli_find_artifact(SCRY_ENV_PROBE_DYLIB, "libscry_probe.dylib", false, true, path_probe, sizeof(path_probe)) == 0) ||
+                     (find_repo_artifact("src/probe/build/libscry_probe.dylib", false, path_probe, sizeof(path_probe)) == 0);
+    bool has_glassd = (scry_cli_find_artifact(SCRY_ENV_GLASS_BIN, "scry-glassd", true, true, path_glassd, sizeof(path_glassd)) == 0) ||
+                      (find_repo_artifact("src/glass/build/scry-glassd", true, path_glassd, sizeof(path_glassd)) == 0);
+    bool has_vmd = (scry_cli_find_artifact(SCRY_ENV_VM_BIN, "scry-vmd", true, true, path_vmd, sizeof(path_vmd)) == 0) ||
+                   (find_repo_artifact("src/vm/build/scry-vmd", true, path_vmd, sizeof(path_vmd)) == 0);
 
     const char *no_fw = getenv(SCRY_ENV_DOCTOR_NO_FRAMEWORKS);
     bool skip_fw = (no_fw && no_fw[0] != '\0' && strcmp(no_fw, "0") != 0);
@@ -290,8 +316,7 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
     const char *glass_vm_status = "unavailable";
     const char *glass_vm_reason = "missing scry-glassd and/or scry-vmd";
     if (has_scryd && has_glassd && has_vmd) {
-        glass_vm_status = "ready";
-        glass_vm_reason = "scryd, scry-glassd, and scry-vmd available";
+        glass_vm_reason = "binaries installed (scry-glassd, scry-vmd), but guest VM launch requires SCRY_VM_SOCKET, a golden macOS VM image, and guest target launcher";
     } else if (!has_scryd) {
         glass_vm_reason = "scryd binary not found";
     }

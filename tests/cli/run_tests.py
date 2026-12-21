@@ -973,6 +973,7 @@ def run_flow(env: Env) -> None:
 
 @test("keep_promote_verify_and_stage_divergence")
 def t_keep_verify(env: Env) -> None:
+    env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
     env.open(args=("--diverge-glass",))
     run_flow(env)
     out = env.root / "checks" / "flow.scry"
@@ -1021,6 +1022,7 @@ def t_keep_verify(env: Env) -> None:
 
 @test("verify_cross_stage_match_passes_and_tampered_check_fails")
 def t_verify_controls(env: Env) -> None:
+    env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
     env.open()
     env.js("see")
     env.js("click", "@e1")
@@ -1198,7 +1200,9 @@ def t_doctor(env: Env) -> None:
     probe_found = d["binaries"]["libscry_probe.dylib"]["found"]
     check(d["stages"]["layout"]["status"] == ("ready" if probe_found else "degraded"), "layout stage readiness")
     glass_ready = d["binaries"]["scry-glassd"]["found"] and d["binaries"]["scry-vmd"]["found"]
-    check(d["stages"]["glass/vm"]["status"] == ("ready" if glass_ready else "unavailable"), "glass/vm readiness")
+    check(d["stages"]["glass/vm"]["status"] == "unavailable", "glass/vm readiness must stay unavailable without guest VM provisioning")
+    if glass_ready:
+        check("binaries installed" in d["stages"]["glass/vm"]["reason"], f"glass/vm reason {d['stages']['glass/vm']}")
     check(d["stages"]["glass/host"]["status"] == "unavailable", "glass/host ready despite skipped TCC")
     check(d["daemon"]["reachable"] is False, "doctor claims a daemon")
     check(res.result["fidelity"]["verified"] == [], "doctor verified capabilities without a session")
@@ -1500,6 +1504,35 @@ def t_repro_shrink(env: Env) -> None:
     check(len(minimal) == 1 and minimal[0]["cmd"] == "click" and "id=status" in minimal[0]["locator"], f"{minimal}")
     plain = env.js("repro", str(fid), "--no-shrink", expect=None)
     check("shrink" not in plain.data and plain.data["reproduced"] is True, f"--no-shrink {plain.data}")
+
+
+@test("glass_stage_fail_closed_and_film_validation")
+def t_glass_fail_closed(env: Env) -> None:
+    vm = env.open("--stage", "glass", "--host", "vm", expect=1)
+    check(vm.error_code == "STAGE_UNAVAILABLE", f"vm glass error {vm.error_code}")
+    check(env.env_reports() == [], f"vm glass bypassed isolation and spawned target: {env.env_reports()}")
+    env.env["SCRY_GLASS_BIN"] = str(env.root / "missing-glassd")
+    env.js("shutdown", expect=None)
+    local = env.open("--stage", "glass", "--host", "local", expect=1)
+    check(local.error_code == "STAGE_UNAVAILABLE", f"local glass error {local.error_code}")
+    check(env.env_reports() == [], f"black-box local glass spawned target without glassd: {env.env_reports()}")
+    del env.env["SCRY_GLASS_BIN"]
+    env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
+    env.js("shutdown", expect=None)
+    opened = env.open("--stage", "glass", "--host", "local")
+    fid = opened.result["fidelity"]
+    check(fid["stage"] == "glass" and fid["input"] == "hid", f"glass fidelity {fid}")
+    check(fid["capture"] in ("display@60", "display@120"), f"glass capture {fid}")
+    bad_film = env.js("film", "999999", expect=1)
+    check(bad_film.error_code != "", f"film 999999 unexpectedly succeeded: {bad_film.doc}")
+    explicit_last = env.js("film", "last", expect=1)
+    check(explicit_last.error_code == "NO_REPLAY", f"explicit film last should use historical lookup: {explicit_last.doc}")
+    check(all(op["op"] != "film" for op in env.ops()), f"explicit film last sent live burst: {env.ops()}")
+    frozen = env.js("clock", "freeze")
+    ffid = frozen.result["fidelity"]
+    check(ffid["time"] == "virtual", f"clock freeze time {ffid}")
+    for cap in ("composited_glass", "live_backdrop", "promotion_120hz"):
+        check(cap not in ffid["verified"], f"{cap} remained verified under virtual time")
 
 
 class Runner:
