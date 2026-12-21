@@ -156,7 +156,7 @@ static bool overlapping_sibling(const ScryUiNode *nodes, size_t count, const Scr
         const ScryUiNode *m = &nodes[k];
         if (m == n || m->parent_index != n->parent_index) continue;
         ScryRect r = intersect(m->frame_pt, n->frame_pt);
-        if (r.w > 1.0 && r.h > 1.0) return true;
+        if (r.w >= 1.0 && r.h >= 1.0 && r.w * r.h >= 1.0) return true;
     }
     return false;
 }
@@ -212,8 +212,9 @@ static void lint(const Elems *e, Out *o) {
             if (!x->is_text || !p || !p->clips_to_bounds) continue;
         } else if (f->code == SCRY_DEFECT_SIBLING_OVERLAP) {
             if (!overlapping_sibling(nodes, k, &nodes[node_of[x - e->items]])) continue;
-        } else if (f->code != SCRY_DEFECT_ALIGNMENT_DRIFT && f->code != SCRY_DEFECT_SPACING_RHYTHM &&
-                   f->code != SCRY_DEFECT_TEXT_TRUNCATION) continue;
+        } else if (f->code == SCRY_DEFECT_ALIGNMENT_DRIFT || f->code == SCRY_DEFECT_SPACING_RHYTHM) {
+            if (eq(x->class_name, "SwiftUI.AccessibilityNode") || !strncmp(x->identifier, "_NS:", 4)) continue;
+        } else if (f->code != SCRY_DEFECT_TEXT_TRUNCATION) continue;
         ScryFinding out = about(f->code, f->severity, x);
         out.measured_value = f->measured_value;
         out.threshold_value = f->threshold_value;
@@ -269,14 +270,13 @@ static void blur(const ScryFrameView *frame, const Elems *e, Out *o) {
 }
 
 static void contrast(const ScryFrameView *frame, const Elems *e, Out *o) {
-    double s = frame->backing_scale;
     for (size_t i = 0; i < e->count; i++) {
         const ScryElementSnapshot *x = &e->items[i];
         ScryRect px;
         if (!drawn(x) || !x->enabled || !has_text(x) || x->frame_pt.w < 8 || x->frame_pt.h < 8 ||
             !to_pixels(frame, x->frame_pt, &px)) continue;
         ScryContrastConfig cfg = scry_contrast_default_config();
-        cfg.erosion_radius_px = s >= 2 ? 1 : 0;
+        cfg.erosion_radius_px = px.h >= 12 ? 1 : 0;
         cfg.min_wcag_ratio = x->font_size_pt >= 18 ? 3.0 : 4.5;
         cfg.min_apca_lc = 0;
         ScryContrastResult res;
@@ -449,26 +449,52 @@ static bool comparable(const ScryFrameView *frames, size_t count) {
     return count > 0;
 }
 
+static bool frames_distinct(const ScryFrameView *a, const ScryFrameView *b) {
+    if (!same_size(a, b)) return true;
+    size_t diff = 0;
+    for (uint32_t y = 0; y < a->height; y++) {
+        const uint8_t *p = a->rgba + (size_t)y * a->stride_bytes;
+        const uint8_t *q = b->rgba + (size_t)y * b->stride_bytes;
+        for (uint32_t x = 0; x < a->width; x++) {
+            int dr = abs((int)p[x * 4] - (int)q[x * 4]);
+            int dg = abs((int)p[x * 4 + 1] - (int)q[x * 4 + 1]);
+            int db = abs((int)p[x * 4 + 2] - (int)q[x * 4 + 2]);
+            if (dr > 8 || dg > 8 || db > 8) {
+                if (++diff >= 16) return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void flash(const ScryFrameView *frames, size_t count, const ScryElementSnapshot *target,
                   const Elems *after, Out *o) {
     if (count < 3 || !comparable(frames, count)) return;
     Copy *copies = calloc(count, sizeof(*copies));
-    if (!copies || !neutralize(frames, count, target ? inset(target->frame_pt, 2) : (ScryRect){0}, copies)) {
+    size_t *unique = calloc(count, sizeof(*unique));
+    if (!copies || !unique || !neutralize(frames, count, target ? inset(target->frame_pt, 2) : (ScryRect){0}, copies)) {
+        free(unique);
         free_copies(copies, count);
         return;
+    }
+    size_t ucount = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!ucount || frames_distinct(&copies[unique[ucount - 1]].view, &copies[i].view)) unique[ucount++] = i;
     }
     ScryFlashConfig cfg = scry_flash_default_config();
     ScryFlashResult best = {0};
     size_t best_index = 0;
-    for (size_t i = 1; i + 1 < count; i++) {
+    for (size_t i = 1; i + 1 < ucount; i++) {
         ScryFlashResult res;
-        if (!scry_temporal_detect_flash(&copies[i - 1].view, &copies[i].view, &copies[i + 1].view, &cfg, &res, NULL) ||
+        if (!scry_temporal_detect_flash(&copies[unique[i - 1]].view, &copies[unique[i]].view,
+                                        &copies[unique[i + 1]].view, &cfg, &res, NULL) ||
             !res.detected) continue;
         if (!best.detected || res.affected_tiles > best.affected_tiles) {
             best = res;
-            best_index = i;
+            best_index = unique[i];
         }
     }
+    free(unique);
     if (best.detected) {
         ScryFrameView *views = calloc(count, sizeof(*views));
         ScryEnergySummary energy = {0};
@@ -504,8 +530,12 @@ static bool element_changed(const ScryElementSnapshot *b, const ScryElementSnaps
            a->is_selected != b->is_selected || a->visible != b->visible;
 }
 
+static bool ambient(const Context *c, const ScryElementSnapshot *x) {
+    return c && c->ambient && GET(c->ambient, x->ref);
+}
+
 static void color_only(const ScryFrameView *frames, size_t count, const ScryElementSnapshot *target,
-                       const Elems *before, const Elems *after, Out *o) {
+                       const Context *c, const Elems *before, const Elems *after, Out *o) {
     if (count < 2 || !comparable(frames, count)) return;
     const ScryFrameView *a = &frames[0], *b = &frames[count - 1];
     ScryFloatMap map = {.width = a->width, .height = a->height, .stride_floats = a->width};
@@ -517,57 +547,70 @@ static void color_only(const ScryFrameView *frames, size_t count, const ScryElem
         return;
     }
     double s = a->backing_scale;
-    ScryRect mask = {0};
-    bool masked = target && to_pixels(a, inset(target->frame_pt, 2), &mask);
-    uint32_t x0 = a->width, y0 = a->height, x1 = 0, y1 = 0;
-    for (uint32_t y = 0; y < a->height; y++) {
-        for (uint32_t x = 0; x < a->width; x++) {
-            if (map.data[(size_t)y * map.stride_floats + x] <= 0.05) continue;
-            if (masked && x >= mask.x && x < mask.x + mask.w && y >= mask.y && y < mask.y + mask.h) continue;
-            if (x < x0) x0 = x;
-            if (y < y0) y0 = y;
-            if (x > x1) x1 = x;
-            if (y > y1) y1 = y;
+    double area = (double)a->width * a->height / (s * s);
+    for (size_t h = 0; h < after->count; h++) {
+        const ScryElementSnapshot *holder = &after->items[h];
+        if (!drawn(holder) || is_container(after, holder) || holder->is_text) continue;
+        if (holder->frame_pt.w * holder->frame_pt.h > 0.25 * area) continue;
+        if (target && (eq(holder->ref, target->ref) || within(after, holder, target))) continue;
+        if (c && ambient(c, holder)) continue;
+        ScryRect box;
+        if (!to_pixels(a, holder->frame_pt, &box)) continue;
+        uint32_t bx0 = (uint32_t)box.x, by0 = (uint32_t)box.y;
+        uint32_t bx1 = (uint32_t)(box.x + box.w), by1 = (uint32_t)(box.y + box.h);
+        uint32_t x0 = a->width, y0 = a->height, x1 = 0, y1 = 0;
+        size_t changed_px = 0;
+        for (uint32_t y = by0; y < by1; y++) {
+            for (uint32_t x = bx0; x < bx1; x++) {
+                if (map.data[(size_t)y * map.stride_floats + x] <= 0.05) continue;
+                changed_px++;
+                if (x < x0) x0 = x;
+                if (y < y0) y0 = y;
+                if (x > x1) x1 = x;
+                if (y > y1) y1 = y;
+            }
         }
+        if (changed_px < 16 || x1 < x0 || y1 < y0) continue;
+        const ScryElementSnapshot *parent = parent_of(after, holder);
+        const ScryElementSnapshot *check_scope = parent ? parent : holder;
+        const ScryElementSnapshot *group = (parent && parent->frame_pt.w * parent->frame_pt.h <= 0.5 * area) ? parent : holder;
+        bool cue_changed = false;
+        const ScryElementSnapshot *ancestor = find(before, check_scope->ref);
+        for (size_t i = 0; ancestor && i < before->count && !cue_changed; i++) {
+            const ScryElementSnapshot *x = &before->items[i];
+            if (target && eq(x->ref, target->ref)) continue;
+            if (ambient(c, x)) continue;
+            if (!within(before, x, ancestor)) continue;
+            const ScryElementSnapshot *now = find(after, x->ref);
+            if (element_changed(x, now)) cue_changed = true;
+        }
+        for (size_t i = 0; i < after->count && !cue_changed; i++) {
+            const ScryElementSnapshot *x = &after->items[i];
+            if (ambient(c, x)) continue;
+            if (within(after, x, check_scope) && !find(before, x->ref)) cue_changed = true;
+        }
+        if (cue_changed) continue;
+        ScryRect px = {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
+        ScryRect pt = {px.x / s, px.y / s, px.w / s, px.h / s};
+        ScryFrameView roi_a = *a, roi_b = *b;
+        roi_a.width = roi_b.width = (uint32_t)px.w;
+        roi_a.height = roi_b.height = (uint32_t)px.h;
+        roi_a.rgba = a->rgba + (size_t)px.y * a->stride_bytes + (size_t)px.x * 4;
+        roi_b.rgba = b->rgba + (size_t)px.y * b->stride_bytes + (size_t)px.x * 4;
+        ScryColorOnlyResult res;
+        if (!scry_spatial_check_color_only_signal(&roi_a, &roi_b, 0.05, 0.1, &res, NULL) ||
+            !res.is_color_only_signal) continue;
+        ScryFinding f = about(SCRY_DEFECT_COLOR_ONLY_SIGNAL, SCRY_SEVERITY_FAIL, group);
+        f.region_pt = pt;
+        f.measured_value = res.min_cvd_delta_e;
+        f.threshold_value = 0.05;
+        snprintf(f.summary, sizeof(f.summary),
+                 "COLOR_ONLY_SIGNAL %s: state change in %s is carried by hue alone (OKLab dE %.3f, %.3f under CVD, "
+                 "shape change %.3f, no text change)", name_of(group), name_of(holder), res.normal_delta_e,
+                 res.min_cvd_delta_e, res.shape_structural_diff);
+        push(o, &f);
     }
     free(map.data);
-    if (x1 < x0 || y1 < y0) return;
-    ScryRect px = {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
-    ScryRect pt = {px.x / s, px.y / s, px.w / s, px.h / s};
-    const ScryElementSnapshot *holder = innermost(after, pt, false);
-    double area = (double)a->width * a->height / (s * s);
-    if (!holder || holder->frame_pt.w * holder->frame_pt.h > 0.25 * area) return;
-    if (target && (eq(holder->ref, target->ref) || within(after, holder, target))) return;
-    const ScryElementSnapshot *group = is_container(after, holder) ? holder : parent_of(after, holder);
-    if (!group) group = holder;
-    for (size_t i = 0; i < before->count; i++) {
-        const ScryElementSnapshot *x = &before->items[i];
-        const ScryElementSnapshot *now = find(after, x->ref);
-        const ScryElementSnapshot *ancestor = find(before, group->ref);
-        if (!ancestor || !within(before, x, ancestor)) continue;
-        if (element_changed(x, now)) return;
-    }
-    for (size_t i = 0; i < after->count; i++) {
-        const ScryElementSnapshot *x = &after->items[i];
-        if (within(after, x, group) && !find(before, x->ref)) return;
-    }
-    ScryFrameView roi_a = *a, roi_b = *b;
-    roi_a.width = roi_b.width = (uint32_t)px.w;
-    roi_a.height = roi_b.height = (uint32_t)px.h;
-    roi_a.rgba = a->rgba + (size_t)px.y * a->stride_bytes + (size_t)px.x * 4;
-    roi_b.rgba = b->rgba + (size_t)px.y * b->stride_bytes + (size_t)px.x * 4;
-    ScryColorOnlyResult res;
-    if (!scry_spatial_check_color_only_signal(&roi_a, &roi_b, 0.05, 0.1, &res, NULL) || !res.is_color_only_signal)
-        return;
-    ScryFinding f = about(SCRY_DEFECT_COLOR_ONLY_SIGNAL, SCRY_SEVERITY_FAIL, group);
-    f.region_pt = pt;
-    f.measured_value = res.min_cvd_delta_e;
-    f.threshold_value = 0.05;
-    snprintf(f.summary, sizeof(f.summary),
-             "COLOR_ONLY_SIGNAL %s: state change in %s is carried by hue alone (OKLab dE %.3f, %.3f under CVD, "
-             "shape change %.3f, no text change)", name_of(group), name_of(holder), res.normal_delta_e,
-             res.min_cvd_delta_e, res.shape_structural_diff);
-    push(o, &f);
 }
 
 static void churn(const Elems *before, const Elems *after, Out *o) {
@@ -625,10 +668,6 @@ static void tooltip(const Context *c, const Elems *before, const Elems *after, O
     push(o, &f);
 }
 
-static bool ambient(const Context *c, const ScryElementSnapshot *x) {
-    return c->ambient && GET(c->ambient, x->ref);
-}
-
 static bool pixel_effect(const ScryFrameView *frames, size_t count, const Elems *before, const Elems *after,
                          const Context *c, const ScryElementSnapshot *target) {
     if (count < 2 || !comparable(frames, count)) return false;
@@ -667,9 +706,15 @@ static bool pixel_effect(const ScryFrameView *frames, size_t count, const Elems 
 }
 
 static bool event_effect(const Context *c, const ScryEvent *events, size_t count) {
+    bool interposed_accept = false;
+    for (size_t i = 0; i < count; i++) {
+        if (eq(events[i].kind, "scry.interposed_accept")) interposed_accept = true;
+    }
     for (size_t i = 0; i < count; i++) {
         const ScryEvent *ev = &events[i];
-        if (!strncmp(ev->kind, "modal.", 6) || eq(ev->kind, "sandbox.denied") || eq(ev->kind, "scry.effect")) return true;
+        if (!strncmp(ev->kind, "modal.", 6) || eq(ev->kind, "sandbox.denied") ||
+            eq(ev->kind, "sandbox.redirect") || eq(ev->kind, "scry.effect")) return true;
+        if (interposed_accept) continue;
         bool initiated = eq(ev->kind, "world.request") || eq(ev->kind, "world.accept") ||
                          eq(ev->kind, "world.app_write") || eq(ev->kind, "world.held");
         if (initiated && c->target && ev->monotonic_ns >= c->target->monotonic_ns &&
@@ -684,8 +729,12 @@ static bool tree_effect(const Context *c, const Elems *before, const Elems *afte
         if (ambient(c, b)) continue;
         if (!a) return true;
         bool self = eq(b->ref, t->ref);
+        bool push_self = self && eq(b->role, "AXButton");
+        bool changed = push_self
+            ? (!eq(a->title, b->title) || !eq(a->value, b->value) || !eq(a->tooltip, b->tooltip) || a->visible != b->visible)
+            : element_changed(b, a);
         ScryRect p = b->frame_pt, q = a->frame_pt;
-        if (element_changed(b, a) || a->occluded != b->occluded || !eq(a->object_id, b->object_id) ||
+        if (changed || a->occluded != b->occluded || !eq(a->object_id, b->object_id) ||
             !eq(a->role, b->role) || fabs(p.x - q.x) > 0.5 || fabs(p.y - q.y) > 0.5 ||
             fabs(p.w - q.w) > 0.5 || fabs(p.h - q.h) > 0.5 || (!self && a->enabled != b->enabled)) return true;
     }
@@ -693,6 +742,74 @@ static bool tree_effect(const Context *c, const Elems *before, const Elems *afte
         if (!find(before, after->items[i].ref) && !ambient(c, &after->items[i])) return true;
     }
     return false;
+}
+
+static const ScryElementSnapshot *same_target(const Elems *after, const ScryElementSnapshot *b) {
+    if (b->semantic_locator[0]) {
+        for (size_t i = 0; i < after->count; i++) {
+            if (eq(after->items[i].semantic_locator, b->semantic_locator)) return &after->items[i];
+        }
+    }
+    if (b->identifier[0]) {
+        for (size_t i = 0; i < after->count; i++) {
+            const ScryElementSnapshot *a = &after->items[i];
+            if (eq(a->identifier, b->identifier) && eq(a->role, b->role) && eq(a->title, b->title)) return a;
+        }
+    }
+    if (b->title[0]) {
+        const ScryElementSnapshot *best = NULL;
+        double best_d = 1e18;
+        for (size_t i = 0; i < after->count; i++) {
+            const ScryElementSnapshot *a = &after->items[i];
+            if (!eq(a->role, b->role) || !eq(a->title, b->title)) continue;
+            if (b->window_number && a->window_number && a->window_number != b->window_number) continue;
+            double d = fabs(a->frame_pt.x - b->frame_pt.x) + fabs(a->frame_pt.y - b->frame_pt.y);
+            if (!best || d < best_d) {
+                best = a;
+                best_d = d;
+            }
+        }
+        return best;
+    }
+    const ScryElementSnapshot *a = counterpart(after, b);
+    return (a && eq(a->role, b->role)) ? a : NULL;
+}
+
+static bool segment_reverted_event(const ScryEvent *events, size_t count, const ScryElementSnapshot *b) {
+    for (size_t i = 0; i < count; i++) {
+        const ScryEvent *ev = &events[i];
+        if (!eq(ev->kind, "state.segment_reverted")) continue;
+        if (!ev->target_id[0] || (b->title[0] && eq(ev->target_id, b->title)) ||
+            (b->identifier[0] && eq(ev->target_id, b->identifier))) return true;
+    }
+    return false;
+}
+
+static void segment_revert_shift(const Context *c, const ScryEvent *events, size_t count,
+                                 const Elems *before, const Elems *after, Out *o) {
+    if (!c->target || !eq(c->cmd, "click")) return;
+    const ScryElementSnapshot *b = find(before, c->target->target_id);
+    if (!b || !b->enabled || !eq(b->role, "AXButton")) return;
+    const ScryElementSnapshot *a = same_target(after, b);
+    if (!a) return;
+    if (segment_reverted_event(events, count, b) && eq(a->value, "0") && !a->is_selected) {
+        ScryFinding f = about(SCRY_DEFECT_STATE_REVERSAL, SCRY_SEVERITY_FAIL, a);
+        snprintf(f.summary, sizeof(f.summary),
+                 "STATE_REVERSAL %s: clicked segment %s reverted to unselected state",
+                 name_of(a), a->title[0] ? a->title : a->ref);
+        push(o, &f);
+    }
+    double dy = a->frame_pt.y - b->frame_pt.y;
+    double dx = a->frame_pt.x - b->frame_pt.x;
+    if (fabs(dy) > 4.0 || fabs(dx) > 4.0) {
+        ScryFinding f = about(SCRY_DEFECT_LAYOUT_THRASH, SCRY_SEVERITY_WARN, a);
+        f.measured_value = fmax(fabs(dx), fabs(dy));
+        f.threshold_value = 4.0;
+        snprintf(f.summary, sizeof(f.summary),
+                 "LAYOUT_THRASH %s: clicked target %s shifted by (%.1f, %.1f)pt",
+                 name_of(a), a->title[0] ? a->title : a->ref, dx, dy);
+        push(o, &f);
+    }
 }
 
 static void no_effect(const Context *c, const ScryEvent *events, size_t count, const ScryFrameView *frames,
@@ -721,9 +838,10 @@ static int action_hook(void *ctx, uint64_t action_id, const ScryEvent *events, s
         const ScryElementSnapshot *target = c.target ? find(&before, c.target->target_id) : NULL;
         from_events(events, event_count, &before, &after, &o);
         flash(frames, frame_count, target, &after, &o);
-        color_only(frames, frame_count, target, &before, &after, &o);
+        color_only(frames, frame_count, target, &c, &before, &after, &o);
         churn(&before, &after, &o);
         tooltip(&c, &before, &after, &o);
+        segment_revert_shift(&c, events, event_count, &before, &after, &o);
         no_effect(&c, events, event_count, frames, frame_count, &before, &after, &o);
         rc = 0;
     }

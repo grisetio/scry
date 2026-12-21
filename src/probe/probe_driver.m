@@ -229,29 +229,37 @@ static NSString *add_node(NSMutableDictionary *nodes, NSView *view, id obj, NSSt
     node.frame = frame;
     node.owner = ivar_owner(view);
     node.enabled = ![view isKindOfClass:NSControl.class] || [(NSControl *)view isEnabled];
-    if ([obj respondsToSelector:@selector(isAccessibilityEnabled)]) node.enabled &= [obj isAccessibilityEnabled];
+    if (([view isKindOfClass:NSControl.class] || obj != view) &&
+        [obj respondsToSelector:@selector(isAccessibilityEnabled)]) node.enabled &= [obj isAccessibilityEnabled];
     node.role = text_value(ax(obj, @selector(accessibilityRole))) ?: @"AXUnknown";
     node.title = text_value(ax(obj, @selector(accessibilityTitle)));
     if (!node.title.length) node.title = text_value(ax(obj, @selector(accessibilityLabel))) ?: @"";
     node.value = text_value(ax(obj, @selector(accessibilityValue))) ?: @"";
     node.identifier = text_value(ax(obj, @selector(accessibilityIdentifier)));
-    if (!node.identifier.length) node.identifier = view.accessibilityIdentifier ?: view.identifier ?: @"";
+    if (!node.identifier.length) node.identifier = (obj == view) ? (view.accessibilityIdentifier ?: view.identifier ?: @"") : @"";
     if ([view isKindOfClass:NSButton.class]) {
         NSButton *button = (NSButton *)view;
-        node.role = @"AXButton";
+        NSString *cellRole = text_value(ax(button.cell, @selector(accessibilityRole)));
+        node.role = cellRole.length ? cellRole : @"AXButton";
         NSString *title = text_value(ax(button.cell, @selector(accessibilityTitle)));
         if (button.title.length) node.title = button.title;
         else if (title.length) node.title = title;
+        if (!node.value.length && ([node.role isEqual:@"AXCheckBox"] || [node.role isEqual:@"AXRadioButton"])) {
+            NSString *cellValue = text_value(ax(button.cell, @selector(accessibilityValue)));
+            node.value = cellValue.length ? cellValue : (button.state == NSControlStateValueOn ? @"1" : @"0");
+        }
     } else if ([view isKindOfClass:NSTextField.class]) {
         NSTextField *field = (NSTextField *)view;
         if ([node.role isEqual:@"AXUnknown"]) node.role = field.editable ? @"AXTextField" : @"AXStaticText";
         if (!node.value.length) node.value = field.stringValue;
     } else if (segment >= 0) {
         NSSegmentedControl *control = (NSSegmentedControl *)view;
+        BOOL selectable = control.trackingMode == NSSegmentSwitchTrackingSelectOne ||
+                          control.trackingMode == NSSegmentSwitchTrackingSelectAny;
         node.enabled &= [control isEnabledForSegment:segment];
         node.role = @"AXButton";
         node.title = [control labelForSegment:segment] ?: @"";
-        node.value = [control isSelectedForSegment:segment] ? @"1" : @"0";
+        node.value = selectable ? ([control isSelectedForSegment:segment] ? @"1" : @"0") : @"";
     }
     node.locator = [NSString stringWithFormat:@"%@/%@:%@:%@", path, node.role, node.identifier, node.title];
     NSString *ref = [NSString stringWithFormat:@"@e%lu", (unsigned long)nodes.count + 1];
@@ -291,6 +299,7 @@ static void walk_view(NSMutableDictionary *nodes, NSView *view, NSString *parent
     NSString *ref = add_node(nodes, view, view, parent, path, frame, -1);
     if (hosting) {
         walk_ax(nodes, view, view, ref, path, [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality], 0);
+        return;
     }
     if ([view isKindOfClass:NSSegmentedControl.class]) {
         NSSegmentedControl *control = (NSSegmentedControl *)view;
@@ -314,7 +323,9 @@ static void walk_view(NSMutableDictionary *nodes, NSView *view, NSString *parent
             x += width;
             add_node(nodes, view, child ?: cell, ref, [path stringByAppendingFormat:@"/segment%ld", (long)i], r, i);
         }
+        return;
     }
+    if ([view isKindOfClass:NSControl.class]) return;
     NSUInteger index = 0;
     for (NSView *child in view.subviews) {
         NSString *next = [path stringByAppendingFormat:@"/%lu", (unsigned long)index++];
@@ -341,7 +352,7 @@ static json_t *describe_node(NSString *ref, ScryTarget *n) {
     NSControl *control = [view isKindOfClass:NSControl.class] ? (NSControl *)view : nil;
     NSTextField *field = [view isKindOfClass:NSTextField.class] ? (NSTextField *)view : nil;
     NSTextView *editor = [view isKindOfClass:NSTextView.class] ? (NSTextView *)view : nil;
-    BOOL isText = field || editor || [n.role isEqual:@"AXStaticText"];
+    BOOL isText = (field && !field.editable) || [n.role isEqual:@"AXStaticText"];
     BOOL isContainer = view.subviews.count && !control && !isText && ![view isKindOfClass:NSImageView.class];
     BOOL clipped = NO;
     NSRect clip = view_frame(window.contentView);
@@ -355,8 +366,12 @@ static json_t *describe_node(NSString *ref, ScryTarget *n) {
     NSRect frame = n.frame;
     BOOL single = field && (field.cell.usesSingleLineMode || !field.cell.wraps || field.maximumNumberOfLines == 1);
     NSSize extent = field ? field.cell.cellSize : editor.attributedString.size;
-    BOOL selected = n.segment >= 0 ? n.segment == [(NSSegmentedControl *)view selectedSegment]
-        : [view isKindOfClass:NSButton.class] && [(NSButton *)view state] == NSControlStateValueOn;
+    BOOL selected = n.segment >= 0
+        ? (([(NSSegmentedControl *)view trackingMode] == NSSegmentSwitchTrackingSelectOne ||
+            [(NSSegmentedControl *)view trackingMode] == NSSegmentSwitchTrackingSelectAny) &&
+           [(NSSegmentedControl *)view isSelectedForSegment:n.segment])
+        : [view isKindOfClass:NSButton.class] && ([n.role isEqual:@"AXCheckBox"] || [n.role isEqual:@"AXRadioButton"]) &&
+          [(NSButton *)view state] == NSControlStateValueOn;
     BOOL focused = window.firstResponder == view || (control.currentEditor && window.firstResponder == control.currentEditor);
     BOOL visible = window.visible && !view.hiddenOrHasHiddenAncestor && view.alphaValue > 0 && NSIntersectsRect(frame, clip);
     BOOL occluded = NO;
@@ -393,29 +408,34 @@ static json_t *describe_node(NSString *ref, ScryTarget *n) {
 }
 
 static json_t *describe(void) {
-    NSArray *windows = scry_driver_windows();
-    refs = live_tree(windows);
-    if (refs.count) scry_note_evidence(SCRY_CAP_GEOMETRY | SCRY_CAP_SEMANTICS);
-    uint32_t generation = scry_ring_bump_generation();
-    json_t *list = json_array(), *elements = json_array();
-    for (NSWindow *w in windows) {
-        json_array_append_new(list, json_pack("{s:I,s:s,s:f,s:f,s:f,s:f,s:f,s:f,s:b}",
-            "window_number", (json_int_t)w.windowNumber, "title", w.title.UTF8String, "backing_scale", (double)w.backingScaleFactor,
-            "x", NSMinX(w.frame), "y", NSMinY(w.frame), "width", NSWidth(w.frame), "height", NSHeight(w.frame),
-            "alpha", (double)w.alphaValue, "modal", w == (NSApp.modalWindow ?: pendingModal)));
+    scry_instrument_watchdog_pause();
+    @try {
+        NSArray *windows = scry_driver_windows();
+        refs = live_tree(windows);
+        if (refs.count) scry_note_evidence(SCRY_CAP_GEOMETRY | SCRY_CAP_SEMANTICS);
+        uint32_t generation = scry_ring_bump_generation();
+        json_t *list = json_array(), *elements = json_array();
+        for (NSWindow *w in windows) {
+            json_array_append_new(list, json_pack("{s:I,s:s,s:f,s:f,s:f,s:f,s:f,s:f,s:b}",
+                "window_number", (json_int_t)w.windowNumber, "title", w.title.UTF8String, "backing_scale", (double)w.backingScaleFactor,
+                "x", NSMinX(w.frame), "y", NSMinY(w.frame), "width", NSWidth(w.frame), "height", NSHeight(w.frame),
+                "alpha", (double)w.alphaValue, "modal", w == (NSApp.modalWindow ?: pendingModal)));
+        }
+        for (NSUInteger i = 1; i <= refs.count; ++i) {
+            NSString *ref = [NSString stringWithFormat:@"@e%lu", (unsigned long)i];
+            json_array_append_new(elements, describe_node(ref, refs[ref]));
+        }
+        if (refs.count) scry_instrument_first_tree();
+        double scale = scry_driver_backing_scale();
+        json_t *result = json_pack("{s:I,s:I,s:f,s:s,s:o,s:o,s:b,s:o}", "generation", (json_int_t)generation,
+            "image_rev", (json_int_t)scry_instrument_image_revision(), "backing_scale", scale,
+            "coordinate_origin", "content_top_left", "windows", list, "elements", elements, "ax_warmed", warmed,
+            "fidelity", fidelity(scale));
+        if (warmed) json_object_set_new(result, "ax_warmup_result", json_integer(warmupError));
+        return result;
+    } @finally {
+        scry_instrument_watchdog_resume();
     }
-    for (NSUInteger i = 1; i <= refs.count; ++i) {
-        NSString *ref = [NSString stringWithFormat:@"@e%lu", (unsigned long)i];
-        json_array_append_new(elements, describe_node(ref, refs[ref]));
-    }
-    if (refs.count) scry_instrument_first_tree();
-    double scale = scry_driver_backing_scale();
-    json_t *result = json_pack("{s:I,s:I,s:f,s:s,s:o,s:o,s:b,s:o}", "generation", (json_int_t)generation,
-        "image_rev", (json_int_t)scry_instrument_image_revision(), "backing_scale", scale,
-        "coordinate_origin", "content_top_left", "windows", list, "elements", elements, "ax_warmed", warmed,
-        "fidelity", fidelity(scale));
-    if (warmed) json_object_set_new(result, "ax_warmup_result", json_integer(warmupError));
-    return result;
 }
 
 @interface ScryAction : NSObject
@@ -540,7 +560,7 @@ static NSString *no_target(NSString *reason) {
     return reason;
 }
 
-static NSString *resolve(json_t *p, ScryTarget **target, NSPoint *location, BOOL requirePoint) {
+static NSString *resolve(json_t *p, ScryTarget **target, NSPoint *location, BOOL requirePoint, BOOL requireEnabled) {
     NSString *ref = string_param(p, "ref") ?: string_param(p, "target");
     json_t *expected = json_object_get(p, "expected_generation");
     if (expected && (!json_is_integer(expected) || json_integer_value(expected) != scry_ring_generation()))
@@ -576,6 +596,13 @@ static NSString *resolve(json_t *p, ScryTarget **target, NSPoint *location, BOOL
         if (!node) return stale(ref, @"semantic locator or owning ivar changed");
         *location = window_point(window, NSMidX(node.frame), NSMidY(node.frame));
         if (requirePoint && NSIsEmptyRect(node.frame)) return stale(ref, @"empty target frame");
+        json_t *x = json_object_get(p, "x"), *y = json_object_get(p, "y");
+        if (x && y && json_is_number(x) && json_is_number(y)) {
+            NSPoint point = NSMakePoint(json_number_value(x), json_number_value(y));
+            if (!NSPointInRect(point, view_frame(window.contentView)))
+                return stale(ref, @"coordinate outside window");
+            *location = window_point(window, point.x, point.y);
+        }
     } else {
         json_t *x = json_object_get(p, "x"), *y = json_object_get(p, "y");
         if (requirePoint || x || y) {
@@ -598,8 +625,8 @@ static NSString *resolve(json_t *p, ScryTarget **target, NSPoint *location, BOOL
         current.errorCode = @"MODAL_ACTIVE";
         return @"target is behind modal window";
     }
-    if (node && !node.enabled) return no_target(@"target is disabled");
-    if (requirePoint) {
+    if (requireEnabled && node && !node.enabled) return no_target(@"target is disabled");
+    if (requireEnabled && requirePoint) {
         NSView *hit = [window.contentView.superview hitTest:*location];
         for (NSView *v = hit; v; v = v.superview)
             if ([v isKindOfClass:NSControl.class] && ![(NSControl *)v isEnabled]) return no_target(@"target is disabled");
@@ -730,7 +757,7 @@ static NSString *mouse_input(NSString *op, json_t *p, NSPoint point, ScryTarget 
             if (!ref) return @"drag requires a destination ref";
             json_t *dst = json_pack("{s:s,s:I}", "ref", ref.UTF8String, "window_number", (json_int_t)window.windowNumber);
             ScryTarget *target;
-            NSString *error = resolve(dst, &target, &end, YES);
+            NSString *error = resolve(dst, &target, &end, YES, YES);
             json_decref(dst);
             if (error) return error;
         } else {
@@ -873,7 +900,7 @@ static NSString *modal(json_t *p) {
     if ([verb isEqual:@"click"]) {
         ScryTarget *target;
         NSPoint point;
-        NSString *error = resolve(p, &target, &point, YES);
+        NSString *error = resolve(p, &target, &point, YES, YES);
         if (error) return error;
         if (window != current.window) return stale(nil, @"expected modal target");
         return mouse_input(@"click", p, point, target);
@@ -888,7 +915,10 @@ static NSString *modal(json_t *p) {
             (!accept && [button.title isEqual:@"Cancel"])) { selected = button; break; }
     }
     if (accept && !selected) selected = (NSButton *)window.defaultButtonCell.controlView;
-    if (selected) [selected performClick:nil];
+    if (selected) {
+        if (selected.action) [selected sendAction:selected.action to:selected.target];
+        else [selected performClick:nil];
+    }
     else if (!accept) [NSApp abortModal];
     else return @"modal has no default button";
     return nil;
@@ -969,7 +999,7 @@ static NSString *act(NSString *op, json_t *p) {
     BOOL resize = [op isEqual:@"resize"];
     ScryTarget *target = nil;
     NSPoint location = NSZeroPoint;
-    NSString *error = resolve(p, &target, &location, !key && !resize);
+    NSString *error = resolve(p, &target, &location, !key && !resize, ![op isEqual:@"hover"]);
     if (error) return error;
     if (key) return keyboard(op, p, target);
     if ([op isEqual:@"scroll"]) return scroll(p, location);
@@ -1003,15 +1033,31 @@ static void handle_ui(int64_t request, uint64_t actionID, NSString *op, json_t *
         scry_ipc_send_ok(request, actionID, describe());
     } else if ([op isEqual:@"look"]) {
         char error[SCRY_MAX_TEXT] = {0};
-        json_t *image = scry_capture_perform(p, error, sizeof(error));
+        json_t *image = NULL;
+        scry_instrument_watchdog_pause();
+        @try {
+            image = scry_capture_perform(p, error, sizeof(error));
+        } @finally {
+            scry_instrument_watchdog_resume();
+        }
         if (image) scry_ipc_send_ok(request, actionID, image);
         else scry_ipc_send_error(request, actionID, error);
     } else if ([op isEqual:@"metrics"]) {
-        json_t *metrics = scry_instrument_collect_metrics(json_is_true(json_object_get(p, "reset_deltas")));
-        json_t *axis = json_object_get(p, "axis");
-        if (json_is_string(axis)) json_object_set(metrics, "axis", axis);
-        json_object_set_new(metrics, "checked", json_true());
-        json_object_set_new(metrics, "fidelity", fidelity(scry_driver_backing_scale()));
+        json_t *metrics = NULL;
+        scry_instrument_watchdog_pause();
+        @try {
+            metrics = scry_instrument_collect_metrics(json_is_true(json_object_get(p, "reset_deltas")));
+            json_t *axis = json_object_get(p, "axis");
+            const char *axisName = json_is_string(axis) ? json_string_value(axis) : NULL;
+            if (axisName) json_object_set(metrics, "axis", axis);
+            bool measured = !axisName || !strcmp(axisName, "leaks") || !strcmp(axisName, "sanitizers");
+            json_object_set_new(metrics, "checked", json_boolean(measured));
+            if (!measured)
+                json_object_set_new(metrics, "note", json_string("axis requires active exercise; not measured by metrics snapshot"));
+            json_object_set_new(metrics, "fidelity", fidelity(scry_driver_backing_scale()));
+        } @finally {
+            scry_instrument_watchdog_resume();
+        }
         scry_ipc_send_ok(request, actionID, metrics);
     } else if ([op isEqual:@"quit"]) {
         scry_ipc_send_ok(request, actionID, json_pack("{s:s,s:o}", "status", "quitting", "fidelity", fidelity(scry_driver_backing_scale())));

@@ -265,6 +265,44 @@ bool world_activity(Session *s, uint64_t action_id) {
     return world_since(s, action_id, 0, UINT64_MAX);
 }
 
+bool action_has_event(Session *s, uint64_t action_id, const char *kind) {
+    History *h = s->history;
+    bool found = false;
+    pthread_mutex_lock(&h->lock);
+    uint64_t start = h->event_count > EVENT_CAP ? h->event_count - EVENT_CAP : 0;
+    for (uint64_t k = start; k < h->event_count && !found; k++) {
+        const ScryEvent *e = &h->events[k % EVENT_CAP];
+        found = e->action_id == action_id && eq(e->kind, kind);
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
+bool session_has_event(Session *s, const char *kind) {
+    History *h = s->history;
+    bool found = false;
+    pthread_mutex_lock(&h->lock);
+    uint64_t start = h->event_count > EVENT_CAP ? h->event_count - EVENT_CAP : 0;
+    for (uint64_t k = start; k < h->event_count && !found; k++) {
+        found = eq(h->events[k % EVENT_CAP].kind, kind);
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
+static bool recent_world_activity(Session *s, uint64_t since_ns) {
+    History *h = s->history;
+    bool found = false;
+    pthread_mutex_lock(&h->lock);
+    uint64_t start = h->event_count > EVENT_CAP ? h->event_count - EVENT_CAP : 0;
+    for (uint64_t k = start; k < h->event_count && !found; k++) {
+        const ScryEvent *e = &h->events[k % EVENT_CAP];
+        found = !strncmp(e->kind, "world.", 6) && e->monotonic_ns >= since_ns;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
 static void control(Action *a, uint64_t window_ms) {
     Session *s = a->s;
     uint64_t deadline = scry_monotonic_ns() + window_ms * NS_PER_MS;
@@ -364,7 +402,10 @@ void see(Action *a) {
         s->bound = before;
         return;
     }
-    if (flag(a->args, "diff")) compare(a, &before);
+    if (flag(a->args, "diff")) {
+        compare(a, &before);
+        analyze(a, &before, NULL, NULL, 0);
+    }
     tree_clear(&before);
     const char *query = str(a->args, "ref", NULL);
     const ScryElementSnapshot *selected = query ? lookup(&s->live, query) : NULL;
@@ -549,7 +590,7 @@ void act(Action *a, json_t *step) {
     bool down = eq(a->cmd, "down"), up = eq(a->cmd, "up");
     bool same_position = up && flag(params, "same_position");
     bool film = flag(params, "film");
-    bool pictures = !down && !eq(a->cmd, "hover");
+    bool pictures = !down;
     bool at = (GET(params, "at") && !json_is_null(GET(params, "at"))) ||
               (GET(params, "x") && GET(params, "y"));
     Pointer p = s->pointer;
@@ -599,8 +640,24 @@ void act(Action *a, json_t *step) {
         PUT(params, "at", json_pack("{s:f,s:f}", "x", x, "y", y));
     }
     if (pictures) {
+        ScryElementSnapshot orig = {0};
+        bool had_target = activation(a->cmd) && target != NULL;
+        if (had_target) orig = *target;
         start_meta = snapshot_frame(a, &images[0], "before");
         if (a->error) goto done;
+        if (had_target) {
+            target = NULL;
+            if (!refresh(a, false)) goto done;
+            const ScryElementSnapshot *live = by_ref(&s->live, orig.ref);
+            if (!live || !same(&orig, live)) {
+                char message[SCRY_MAX_TEXT];
+                snprintf(message, sizeof(message), "STALE %s · expected %s, now %s", orig.ref,
+                         orig.title, live ? live->title : "missing");
+                stale(a, &orig, message);
+                goto done;
+            }
+            target = live;
+        }
     }
     if (film) {
         char dir[SCRY_MAX_PATH];
@@ -648,11 +705,26 @@ void act(Action *a, json_t *step) {
             before = (Tree){0};
             goto done;
         }
-        if (activation(a->cmd) &&
-            (!differs(&before, &s->live, target ? target->ref : NULL) || world_activity(s, a->id))) {
-            bool late = settle(a, 200);
-            if (late && target && !flag(a->data, "effect") &&
-                !world_since(s, a->id, a->dispatched, a->replied + 100 * NS_PER_MS)) control(a, 300);
+        if (activation(a->cmd)) {
+            probe_drain(s);
+            uint64_t bg_since = a->dispatched > 500 * NS_PER_MS ? a->dispatched - 500 * NS_PER_MS : 0;
+            bool world_interposed = flag(s->hello, "posix_interpose") && session_has_event(s, "sandbox.redirect");
+            bool causal_world = action_has_event(s, a->id, "sandbox.redirect") ||
+                                (!world_interposed &&
+                                 world_since(s, a->id, a->dispatched, a->replied + 100 * NS_PER_MS));
+            bool unchanged = !differs(&before, &s->live, target ? target->ref : NULL);
+            bool bg_recent = world_interposed && !causal_world && recent_world_activity(s, bg_since);
+            if (unchanged || world_activity(s, a->id) || bg_recent) {
+                bool late = (unchanged || world_activity(s, a->id)) ? settle(a, 200) : false;
+                probe_drain(s);
+                world_interposed = flag(s->hello, "posix_interpose") && session_has_event(s, "sandbox.redirect");
+                causal_world = action_has_event(s, a->id, "sandbox.redirect") ||
+                               (!world_interposed &&
+                                world_since(s, a->id, a->dispatched, a->replied + 100 * NS_PER_MS));
+                bool bg_world = (world_activity(s, a->id) || bg_recent) && !causal_world;
+                if ((late || bg_world) && target && !flag(a->data, "effect") &&
+                    !json_array_size(GET(a->data, "ivar_diffs")) && !causal_world) control(a, 400);
+            }
         }
         compare(a, &before);
     }
@@ -664,11 +736,11 @@ void act(Action *a, json_t *step) {
             frames++;
         }
     }
-    if (film) {
+    if (frames >= 2) {
         char key[32];
         snprintf(key, sizeof(key), "%llu", (unsigned long long)a->id);
         json_object_set(s->films, key, film_meta);
-        json_object_set(a->data, "frames", film_meta);
+        if (film) json_object_set(a->data, "frames", film_meta);
     }
     if (target) snprintf(a->summary, sizeof(a->summary), "%s %s (%s)", a->cmd, target->ref, target->title);
 done:

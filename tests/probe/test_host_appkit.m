@@ -70,7 +70,7 @@ static int connect_unix(const char *path) {
     CALayer *pulse;
     NSInteger modalTimerCount;
     NSEventModifierFlags flags;
-    NSInteger counter, selected, response, timerCount, effects, stars;
+    NSInteger counter, selected, response, timerCount, effects, stars, flagged;
     double dateSeconds, referenceSeconds;
 }
 - (NSButton *)button:(NSString *)title x:(CGFloat)x y:(CGFloat)y selector:(SEL)action {
@@ -264,6 +264,9 @@ static int connect_unix(const char *path) {
     stars++;
     label.stringValue = field.stringValue;
 }
+- (void)toggleFlag:(NSButton *)sender {
+    flagged = sender.state == NSControlStateValueOn ? 1 : 0;
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     if (getenv("SCRY_TEST_POPOVER")) {
@@ -325,8 +328,13 @@ static int connect_unix(const char *path) {
     segments.selectedSegment = 0;
     [window.contentView addSubview:segments];
     label = [NSTextField labelWithString:@"Count 0"];
-    label.frame = NSMakeRect(20, 150, 300, 24);
+    label.frame = NSMakeRect(20, 150, 170, 24);
     [window.contentView addSubview:label];
+    NSButton *flag = [NSButton checkboxWithTitle:@"Flag" target:self action:@selector(toggleFlag:)];
+    [flag sizeToFit];
+    flag.frame = NSMakeRect(200, 152, NSWidth(flag.frame), NSHeight(flag.frame));
+    flag.accessibilityIdentifier = @"flag";
+    [window.contentView addSubview:flag];
     field = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 104, 264, 28)];
     field.accessibilityIdentifier = @"editor";
     field.target = self;

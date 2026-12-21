@@ -25,35 +25,71 @@ static void set_timing(CALayer *layer, float speed, double offset) {
     [CATransaction flush];
 }
 
+static void fill_window_background(CGContextRef ctx, NSWindow *window, CGRect rect) {
+    __block CGFloat r = 0.925, g = 0.925, b = 0.925, a = 1.0;
+    __block BOOL fill = NO;
+    NSAppearance *app = window.effectiveAppearance ?: NSApp.effectiveAppearance;
+    void (^resolveColor)(void) = ^{
+        NSColor *srgb = [window.backgroundColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        if (!srgb || srgb.alphaComponent < 0.01) {
+            if ([window.contentView isKindOfClass:NSVisualEffectView.class] || window.isOpaque)
+                srgb = [NSColor.windowBackgroundColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            else return;
+        }
+        if (srgb && srgb.alphaComponent > 0.01) {
+            [srgb getRed:&r green:&g blue:&b alpha:&a];
+            fill = YES;
+        }
+    };
+    if (app) [app performAsCurrentDrawingAppearance:resolveColor];
+    else resolveColor();
+    if (fill) {
+        CGContextSetRGBFillColor(ctx, r, g, b, a);
+        CGContextFillRect(ctx, rect);
+    }
+}
+
 static CGImageRef capture_layer(NSWindow *window, json_t *params, CGFloat scale, bool model, uint64_t *capture) {
-    NSView *view = window.contentView;
-    if (!view.layer && !scry_driver_status_window(window)) view.wantsLayer = YES;
-    [view layoutSubtreeIfNeeded];
-    [window displayIfNeeded];
-    CALayer *layer = view.layer;
-    if (!layer) return NULL;
-    CGRect rect = layer.bounds;
-    CGContextRef ctx = bitmap(llround(rect.size.width * scale), llround(rect.size.height * scale),
-                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    if (!ctx) return NULL;
-    float speed = layer.speed;
-    double offset = layer.timeOffset;
-    json_t *time = json_object_get(params, "virtual_time_offset");
-    bool adjust = time || json_is_true(json_object_get(params, "freeze_animations"));
+    scry_instrument_watchdog_pause();
+    CGContextRef ctx = NULL;
+    CALayer *layer = nil;
+    float speed = 1;
+    double offset = 0;
+    bool adjust = false;
     CGImageRef image = NULL;
     @try {
+        NSView *view = window.contentView;
+        if (!view.layer && !scry_driver_status_window(window)) view.wantsLayer = YES;
+        [view layoutSubtreeIfNeeded];
+        [window displayIfNeeded];
+        layer = view.layer;
+        if (!layer) return NULL;
+        CGRect rect = layer.bounds;
+        ctx = bitmap(llround(rect.size.width * scale), llround(rect.size.height * scale),
+                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        if (!ctx) return NULL;
+        speed = layer.speed;
+        offset = layer.timeOffset;
+        json_t *time = json_object_get(params, "virtual_time_offset");
+        adjust = time || json_is_true(json_object_get(params, "freeze_animations"));
         if (adjust) set_timing(layer, 0, time ? json_number_value(time) : [layer convertTime:CACurrentMediaTime() fromLayer:nil]);
         else [CATransaction flush];
-        CGContextScaleCTM(ctx, scale, scale);
-        CGContextTranslateCTM(ctx, -rect.origin.x, -rect.origin.y);
         CALayer *target = model ? layer : (layer.presentationLayer ?: layer);
+        CGContextScaleCTM(ctx, scale, scale);
+        if (target.geometryFlipped) {
+            CGContextTranslateCTM(ctx, 0, rect.size.height);
+            CGContextScaleCTM(ctx, 1, -1);
+        }
+        CGContextTranslateCTM(ctx, -rect.origin.x, -rect.origin.y);
+        fill_window_background(ctx, window, rect);
         *capture = scry_clock_monotonic_ns();
         [target renderInContext:ctx];
         image = CGBitmapContextCreateImage(ctx);
     } @finally {
-        CGContextRelease(ctx);
-        if (adjust && (!image || !json_is_true(json_object_get(params, "keep_frozen"))))
+        if (ctx) CGContextRelease(ctx);
+        if (layer && adjust && (!image || !json_is_true(json_object_get(params, "keep_frozen"))))
             set_timing(layer, speed, offset);
+        scry_instrument_watchdog_resume();
     }
     return image;
 }
@@ -299,6 +335,7 @@ static CGImageRef capture_midpoint(NSWindow *window, CGFloat scale, uint64_t *ca
 }
 
 NSString *scry_capture_film_frame(NSWindow *window, NSString *directory, json_t *frames, BOOL mid) {
+    scry_instrument_watchdog_pause();
     CGFloat scale = window.backingScaleFactor;
     CGImageRef images[2] = {NULL, NULL};
     uint64_t captures[2] = {0, 0};
@@ -319,6 +356,7 @@ NSString *scry_capture_film_frame(NSWindow *window, NSString *directory, json_t 
         }
     } @finally {
         for (int i = 0; i < 2; ++i) if (images[i]) CGImageRelease(images[i]);
+        scry_instrument_watchdog_resume();
     }
     return nil;
 }
@@ -403,6 +441,7 @@ json_t *scry_capture_perform(json_t *params, char *err, size_t cap) {
     CGImageRef image = NULL;
     NSString *failure = nil;
     @try {
+        scry_instrument_watchdog_pause();
         if (contrast) set_contrast(contrast);
         if (appearance) window.appearance = [NSAppearance appearanceNamed:appearance];
         if (appearance) {
@@ -432,7 +471,12 @@ json_t *scry_capture_perform(json_t *params, char *err, size_t cap) {
         if (contrast) set_contrast(priorContrast);
         if (appearance) window.appearance = original;
         if (rtl) window.contentView.userInterfaceLayoutDirection = direction;
-        if (appearance || rtl) refresh_window(window);
+        if (appearance || rtl) {
+            refresh_window(window);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
+            [CATransaction flush];
+        }
+        scry_instrument_watchdog_resume();
     }
     if (!image) {
         snprintf(err, cap, "%s capture failed: %s", mode, failure.UTF8String ?: "no image");

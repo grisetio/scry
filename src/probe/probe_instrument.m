@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #include "probe_internal.h"
 #include <mach/mach.h>
+#include <os/activity.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -19,13 +20,18 @@ static NSHashTable<NSView *> *views, *createdThisTick;
 @end
 
 static NSMapTable<NSView *, ScryAllocationTick *> *allocations;
-static BOOL seen;
+static atomic_bool seen;
 static __weak NSView *dirtyContainer;
 static uint64_t created, previousCreated, previousDeallocated;
 static pthread_t watchdog;
 static bool watching;
 static uint32_t threshold;
 static uint64_t loopPass, measuredStalls;
+static atomic_int watchdogPaused;
+static atomic_uint_fast64_t watchdogPauseGen;
+static pthread_mutex_t activityLock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t activity; uint64_t action; } activityMap[64];
+static size_t activityCursor;
 
 uint64_t scry_instrument_active_action(void) { return atomic_load(&actionID); }
 void scry_instrument_set_active_action(uint64_t value) { actionID = value; }
@@ -74,7 +80,10 @@ static void register_identity(NSView *view, NSString *identifier) {
     const char *name = identifier.UTF8String;
     pthread_mutex_lock(&identityLock);
     ViewIdentity **slot = identity_slot(record->entry.key);
-    *slot = &record->entry;
+    if (*slot != &record->entry) {
+        record->entry.next = *slot ? (*slot)->next : NULL;
+        *slot = &record->entry;
+    }
     scry_utf8_copy(record->entry.identifier, sizeof(record->entry.identifier), name);
     pthread_mutex_unlock(&identityLock);
 }
@@ -210,7 +219,32 @@ static void note_stall(uint64_t us) {
     scry_ring_push_event(active, 0, "input.send_action", name, detail, NULL);
     dirty = true;
     uint64_t pass = loopPass, before = measuredStalls, start = scry_clock_monotonic_ns();
-    BOOL result = [self scry_sendAction:action to:target from:sender];
+    NSSegmentedControl *segControl = [sender isKindOfClass:NSSegmentedControl.class] ? (NSSegmentedControl *)sender : nil;
+    BOOL segSelectable = segControl && (segControl.trackingMode == NSSegmentSwitchTrackingSelectOne ||
+                                        segControl.trackingMode == NSSegmentSwitchTrackingSelectAny);
+    NSInteger beforeSeg = segSelectable ? segControl.selectedSegment : -1;
+    BOOL beforeSegSelected = beforeSeg >= 0 && [segControl isSelectedForSegment:beforeSeg];
+    BOOL result;
+    if (active) {
+        os_activity_t actObj = os_activity_create("scry.send_action", OS_ACTIVITY_NONE, OS_ACTIVITY_FLAG_DETACHED);
+        struct os_activity_scope_state_s actScope;
+        os_activity_scope_enter(actObj, &actScope);
+        scry_instrument_register_activity((uint64_t)os_activity_get_identifier(OS_ACTIVITY_CURRENT, NULL), active);
+        @try {
+            result = [self scry_sendAction:action to:target from:sender];
+        } @finally {
+            os_activity_scope_leave(&actScope);
+        }
+    } else {
+        result = [self scry_sendAction:action to:target from:sender];
+    }
+    if (active && beforeSegSelected && ![segControl isSelectedForSegment:beforeSeg]) {
+        NSString *segLabel = [segControl labelForSegment:beforeSeg] ?: @"";
+        char revDetail[80];
+        snprintf(revDetail, sizeof(revDetail), "segment=%ld reverted_to=%ld",
+                 (long)beforeSeg, (long)segControl.selectedSegment);
+        scry_ring_push_event(active, 0, "state.segment_reverted", segLabel.UTF8String, revDetail, NULL);
+    }
     uint64_t us = (scry_clock_monotonic_ns() - start) / 1000;
     if (enabled && pass == loopPass && measuredStalls == before && us >= (uint64_t)threshold * 1000) {
         measuredStalls++;
@@ -324,30 +358,94 @@ static void hook_constraint_failure(Class cls) {
     }), method_getTypeEncoding(method));
 }
 
+void scry_instrument_watchdog_pause(void) {
+    atomic_fetch_add(&watchdogPauseGen, 1);
+    atomic_fetch_add(&watchdogPaused, 1);
+}
+
+void scry_instrument_watchdog_resume(void) {
+    atomic_fetch_add(&watchdogPauseGen, 1);
+    atomic_fetch_sub(&watchdogPaused, 1);
+}
+
+void scry_instrument_register_activity(uint64_t activity_id, uint64_t action_id) {
+    if (!activity_id || !action_id) return;
+    pthread_mutex_lock(&activityLock);
+    activityMap[activityCursor % 64].activity = activity_id;
+    activityMap[activityCursor % 64].action = action_id;
+    activityCursor++;
+    pthread_mutex_unlock(&activityLock);
+}
+
+static uint64_t lookup_activity(uint64_t activity_id) {
+    if (!activity_id) return 0;
+    uint64_t found = 0;
+    pthread_mutex_lock(&activityLock);
+    for (size_t i = 0; i < 64; ++i) {
+        if (activityMap[i].activity == activity_id) {
+            found = activityMap[i].action;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&activityLock);
+    return found;
+}
+
+uint64_t scry_instrument_causal_action(void) {
+    os_activity_id_t parent = 0;
+    os_activity_id_t current = os_activity_get_identifier(OS_ACTIVITY_CURRENT, &parent);
+    uint64_t action = lookup_activity((uint64_t)current);
+    if (!action && parent) action = lookup_activity((uint64_t)parent);
+    return action;
+}
+
 static void *watch_main(void *unused) {
     (void)unused;
     pthread_setname_np("scry.main-watch");
     while (enabled) {
+        if (!atomic_load(&seen) || atomic_load(&watchdogPaused) > 0) {
+            usleep(10000);
+            continue;
+        }
         @autoreleasepool {
             dispatch_semaphore_t ack = dispatch_semaphore_create(0);
             __block uint64_t answered = 0;
+            uint64_t gen = atomic_load(&watchdogPauseGen);
+            uint64_t sampleAction = scry_instrument_active_action();
             uint64_t start = scry_clock_monotonic_ns();
-            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            CFArrayRef modes = (__bridge CFArrayRef)@[(__bridge id)kCFRunLoopCommonModes,
+                                                      NSModalPanelRunLoopMode,
+                                                      NSEventTrackingRunLoopMode];
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), modes, ^{
                 answered = scry_clock_monotonic_ns();
                 dispatch_semaphore_signal(ack);
             });
             CFRunLoopWakeUp(CFRunLoopGetMain());
             bool reported = false;
+            bool invalidated = false;
             while (enabled) {
                 int64_t wait = (int64_t)MIN(threshold, 20u) * NSEC_PER_MSEC;
                 bool done = dispatch_semaphore_wait(ack, dispatch_time(DISPATCH_TIME_NOW, wait)) == 0;
-                uint64_t us = ((done ? answered : scry_clock_monotonic_ns()) - start) / 1000;
+                uint64_t activeNow = scry_instrument_active_action();
+                if (!sampleAction && activeNow) sampleAction = activeNow;
+                if (atomic_load(&watchdogPaused) > 0 || atomic_load(&watchdogPauseGen) != gen) {
+                    invalidated = true;
+                    if (done) break;
+                    gen = atomic_load(&watchdogPauseGen);
+                    continue;
+                }
+                if (invalidated) {
+                    if (done) break;
+                    continue;
+                }
+                uint64_t end = done ? answered : scry_clock_monotonic_ns();
+                uint64_t us = end > start ? (end - start) / 1000 : 0;
                 if (enabled && us > (uint64_t)threshold * 1000) {
                     note_stall(us);
                     if (!reported) {
+                        uint64_t attributed = sampleAction ?: scry_instrument_active_action();
                         defect(SCRY_DEFECT_MAIN_THREAD_STALL, "main.stall", "main",
-                               "Main run loop exceeded response threshold", us / 1000., threshold,
-                               scry_instrument_active_action());
+                               "Main run loop exceeded response threshold", us / 1000., threshold, attributed);
                         reported = true;
                     }
                 }

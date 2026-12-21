@@ -53,7 +53,7 @@ static int probe_connect(int fd, const struct sockaddr *addr, socklen_t len) {
             }
             memcpy(proxy.sun_path, decision.redirect_path, bytes + 1);
             proxy.sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + bytes + 1);
-            scry_ring_push_event(scry_instrument_active_action(), 0, "sandbox.redirect", target, proxy.sun_path, NULL);
+            scry_ring_push_event(scry_instrument_causal_action(), 0, "sandbox.redirect", target, proxy.sun_path, NULL);
             return connect(fd, (const struct sockaddr *)&proxy, proxy.sun_len);
         }
     } else if (addr->sa_family == AF_INET || addr->sa_family == AF_INET6) {

@@ -137,6 +137,20 @@ bool launch_options(Action *a, json_t *options) {
     }
     PUT(options, "binary", json_string(binary));
     if (!user_env(a, options) || !probe_library(a, options)) return false;
+    const char *stage = str(options, "stage", "layout");
+    const char *host = str(options, "host", eq(stage, "layout") ? "local" : "vm");
+    char glassd[SCRY_MAX_PATH] = "";
+    if (eq(stage, "glass") && eq(host, "local") && resolve_glassd(glassd))
+        PUT(options, "glass_bin", json_string(glassd));
+    else if (eq(stage, "glass") && !GET(options, "glass_bin")) {
+        if (!eq(str(options, "probe_dylib", ""), SCRY_PROBE_DYLIB_NONE)) {
+            reject(a, "STAGE_UNAVAILABLE", "%s/%s is unavailable: no %s backend (set %s or install it beside scryd)",
+                   stage, host, eq(host, "vm") ? "scry-vmd" : "scry-glassd", SCRY_ENV_GLASS_BIN);
+            return false;
+        }
+    } else if (!eq(stage, "glass")) {
+        json_object_del(options, "glass_bin");
+    }
     if (!GET(options, "argv")) PUT(options, "argv", json_array());
     json_t *args = GET(options, "argv");
     size_t i;

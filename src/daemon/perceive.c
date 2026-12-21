@@ -457,12 +457,23 @@ static void matrix(Action *a) {
             int64_t window = 0;
             json_t *frame = look(a, variant, &images[tiles], &window);
             if (frame) {
-                bool mirrored = eq(json_string_value(axis), "rtl");
-                if (mirrored) json_array_append_new(gaps, json_pack("{s:O,s:s}", "variant", variant,
-                    "reason", "tree geometry is not mirrored, so pixel oracles were skipped"));
-                analyze_frame(a, mirrored ? NULL : &images[tiles].view, window, true);
-                json_array_append_new(cells, json_pack("{s:O,s:o}", "matrix", variant, "frame", frame));
-                tiles++;
+                bool applied = flag(frame, "matrix_applied");
+                if (!applied) {
+                    json_array_append_new(gaps, json_pack("{s:O,s:s,s:o}", "variant", variant,
+                        "reason", str(frame, "note", "probe reported variant not applied"), "frame", frame));
+                    image_release(&images[tiles]);
+                } else {
+                    bool mirrored = eq(json_string_value(axis), "rtl");
+                    bool downscaled = eq(json_string_value(axis), "scale") &&
+                                      images[tiles].view.backing_scale < a->s->ledger.backing_scale - 0.1;
+                    if (mirrored) json_array_append_new(gaps, json_pack("{s:O,s:s}", "variant", variant,
+                        "reason", "tree geometry is not mirrored, so pixel oracles were skipped"));
+                    else if (downscaled) json_array_append_new(gaps, json_pack("{s:O,s:s}", "variant", variant,
+                        "reason", "synthetic downscale from native backing_scale; pixel contrast skipped"));
+                    analyze_frame(a, (mirrored || downscaled) ? NULL : &images[tiles].view, window, true);
+                    json_array_append_new(cells, json_pack("{s:O,s:o}", "matrix", variant, "frame", frame));
+                    tiles++;
+                }
             }
             json_decref(variant);
         }
@@ -479,7 +490,8 @@ static void matrix(Action *a) {
     }
     for (size_t k = 0; images && k < MATRIX_MAX; k++) image_release(&images[k]);
     free(images);
-    snprintf(a->summary, sizeof(a->summary), "matrix: %zu probe-confirmed variants", json_array_size(cells));
+    snprintf(a->summary, sizeof(a->summary), "matrix: %zu probe-confirmed variants, %zu unverified",
+             json_array_size(cells), json_array_size(gaps));
 }
 
 static void wait_ms(Session *s, uint64_t ms) {
@@ -494,7 +506,7 @@ static json_t *metrics(Action *a, const char *axis, uint64_t budget_ms) {
     json_t *params = json_pack("{s:s,s:I}", "axis", axis, "budget_ms", (json_int_t)budget_ms);
     json_t *data = probe_optional(a, SCRY_PROBE_OP_METRICS, params);
     json_decref(params);
-    if (data && (!eq(str(data, "axis", axis), axis) || !flag(data, "checked"))) {
+    if (data && (!eq(str(data, "axis", ""), axis) || !flag(data, "checked"))) {
         json_decref(data);
         return NULL;
     }

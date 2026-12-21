@@ -181,13 +181,14 @@ static int start_locked(const ScryProbeConfig *cfg, bool defer) {
     active = true;
     uint64_t generation = ++epoch;
     if (defer || !pthread_main_np()) {
-        launchObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification
+        launchObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification
             object:nil queue:nil usingBlock:^(NSNotification *note) {
                 (void)note;
                 deferred_start(generation);
             }];
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ deferred_start(generation); });
-        CFRunLoopWakeUp(CFRunLoopGetMain());
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            deferred_start(generation);
+        });
         return 0;
     }
     rc = activate_locked();

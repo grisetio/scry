@@ -261,14 +261,17 @@ void analyze(Action *a, const Tree *before, const ScryElementSnapshot *target,
              const ScryFrameView *frames, size_t frame_count) {
     Session *s = a->s;
     History *h = s->history;
-    size_t n = 0, count = 0, extra = 3 + json_object_size(a->ambient);
+    size_t n = 0, count = 0, extra = 4 + json_object_size(a->ambient);
+    bool interposed_accept = flag(s->hello, "posix_interpose") && session_has_event(s, "sandbox.redirect");
     pthread_mutex_lock(&h->lock);
     uint64_t start = h->event_count > EVENT_CAP ? h->event_count - EVENT_CAP : 0;
     ScryEvent *events = calloc(h->event_count - start + extra + 1, sizeof(*events));
     if (events && target) {
         events[n++] = synthetic("scry.target", target->ref, a->cmd, a->dispatched, a->id);
         if (a->replied) events[n++] = synthetic("scry.prompt", "", "", a->replied + 100 * NS_PER_MS, a->id);
-        if (a->error || flag(a->data, "effect") || json_array_size(GET(a->data, "deltas")))
+        if (interposed_accept) events[n++] = synthetic("scry.interposed_accept", "", "", a->dispatched, a->id);
+        if (a->error || flag(a->data, "effect") || json_array_size(GET(a->data, "deltas")) ||
+            json_array_size(GET(a->data, "ivar_diffs")))
             events[n++] = synthetic("scry.effect", target->ref, "probe reported an effect", a->dispatched, a->id);
         const char *ref;
         json_t *v;
@@ -323,8 +326,9 @@ void track_values(Action *a, const Tree *tree) {
         const ScryElementSnapshot *e = &tree->items[i];
         const char *text = e->value[0] ? e->value : e->is_text ? e->title : NULL;
         if (!text || !*text) continue;
-        char key[SCRY_MAX_ID + 8];
-        if (e->identifier[0]) snprintf(key, sizeof(key), "%s", e->identifier);
+        char key[SCRY_MAX_LOCATOR + 16];
+        if (e->semantic_locator[0]) snprintf(key, sizeof(key), "%s", e->semantic_locator);
+        else if (e->identifier[0]) snprintf(key, sizeof(key), "%s", e->identifier);
         else snprintf(key, sizeof(key), "ref:%s", e->ref);
         json_t *hist = GET(s->values, key);
         if (!hist) {

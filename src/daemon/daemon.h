@@ -209,6 +209,8 @@ bool tree_changed(const Tree *a, const Tree *b);
 bool settle(Action *a, uint64_t budget_ms);
 void compare(Action *a, const Tree *before);
 bool world_activity(Session *s, uint64_t action_id);
+bool action_has_event(Session *s, uint64_t action_id, const char *kind);
+bool session_has_event(Session *s, const char *kind);
 const ScryElementSnapshot *by_ref(const Tree *tree, const char *ref);
 const ScryElementSnapshot *by_locator(const Tree *tree, const char *locator);
 const ScryElementSnapshot *lookup(const Tree *tree, const char *query);

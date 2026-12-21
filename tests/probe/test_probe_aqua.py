@@ -248,6 +248,12 @@ def appkit(client, world, evidence, static):
     changed(client.request("click", ref=segment["ref"]), "selected", 2)
     tree = client.see("Probe AppKit")
     check(find(tree, title="Blue", segment=2)["is_selected"], segment)
+    checkbox = find(tree, identifier="flag", role="AXCheckBox")
+    check(not checkbox["is_selected"] and checkbox["value"] == "0", checkbox)
+    changed(client.request("click", ref=checkbox["ref"]), "flagged", 1)
+    tree = client.see("Probe AppKit")
+    checkbox = find(tree, identifier="flag", role="AXCheckBox")
+    check(checkbox["is_selected"] and checkbox["value"] == "1", checkbox)
     for destination in (dict(to_ref=segment["ref"]), dict(by=dict(dx=300, dy=180))):
         drag = client.request("drag", ref=ref, **destination)
         check(not any(d["ivar"] == "counter" for d in drag["ivar_diffs"]), "drag did not leave control", drag)

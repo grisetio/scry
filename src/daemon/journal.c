@@ -198,7 +198,7 @@ static json_t *check_document(Session *s, const char *name, size_t count) {
     json_t *doc = json_pack("{s:s,s:i,s:s,s:s,s:O,s:[]}", "format", SCRY_CHECK_FORMAT_NAME, "v", SCRY_IPC_VERSION,
         "name", name, "baseline_stage", scry_ipc_stage_name(s->baseline_stage), "initial_world", s->initial, "steps");
     PUT(doc, "host", json_string(scry_stage_host_name(s->baseline_stage)));
-    const char *fields[] = {"binary", "argv", "probe_dylib", "sandbox_mode", "world", "handshake_timeout_ms"};
+    const char *fields[] = {"binary", "argv", "env", "probe_dylib", "sandbox_mode", "world", "handshake_timeout_ms"};
     for (size_t i = 0; i < COUNT(fields); i++) {
         if (GET(s->options, fields[i])) json_object_set(doc, fields[i], GET(s->options, fields[i]));
     }
@@ -343,7 +343,35 @@ static json_t *trial(Action *a, json_t *doc) {
     if (eq(a->cmd, "film")) {
         char key[32];
         snprintf(key, sizeof(key), "%llu", (unsigned long long)s->last_action);
-        if (GET(s->films, key)) json_object_set(a->data, "frames", GET(s->films, key));
+        json_t *orig = GET(s->films, key);
+        if (orig) {
+            json_t *copied = json_array();
+            size_t fi;
+            json_t *entry;
+            bool ok = copied != NULL;
+            json_array_foreach(orig, fi, entry) {
+                json_t *clone = json_deep_copy(entry);
+                const char *src = str(clone, "path", "");
+                char dst[SCRY_MAX_PATH];
+                size_t len = 0;
+                uint8_t *bytes = (*src == '/' && evidence_path(a->s, dst, sizeof(dst), "replay-film", ".png"))
+                    ? read_artifact(src, 64u * 1024u * 1024u, &len) : NULL;
+                if (!clone || !bytes || !write_artifact(dst, bytes, len)) {
+                    free(bytes);
+                    json_decref(clone);
+                    ok = false;
+                    break;
+                }
+                free(bytes);
+                PUT(clone, "path", json_string(dst));
+                json_array_append_new(copied, clone);
+            }
+            if (ok) PUT(a->data, "frames", copied);
+            else {
+                json_decref(copied);
+                reject(&run, "FILM_COPY", "Cannot preserve replayed film frames");
+            }
+        }
     }
     PUT(row, "findings", run.findings);
     json_decref(run.data);
