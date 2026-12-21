@@ -163,11 +163,18 @@ static void startup_error(bool json, const char *code, const char *fmt, ...) {
 }
 
 static void usage(FILE *out) {
+#ifdef SCRY_GLASS_ALLOW_STANDALONE_HOST_LEASE
     fprintf(out,
             "usage: scry-glassd --mode vm-guest|host-lease (--socket PATH | --connect-socket PATH | --vsock-port PORT)\n"
             "                   [--opt-in-host-lease] [--lease-ttl-ms MS] [--lease-owner ID] [--lease-lock PATH]\n"
             "                   [--target-pid PID | --bundle-id ID] [--probe-socket PATH] [--evidence-dir PATH]\n"
             "       scry-glassd --doctor [--json] [--mode vm-guest|host-lease]\n");
+#else
+    fprintf(out,
+            "usage: scry-glassd --mode vm-guest (--socket PATH | --connect-socket PATH | --vsock-port PORT)\n"
+            "                   [--target-pid PID | --bundle-id ID] [--probe-socket PATH] [--evidence-dir PATH]\n"
+            "       scry-glassd --doctor [--json] [--mode vm-guest|host-lease]\n");
+#endif
 }
 
 static bool parse_u64(const char *s, uint64_t max, uint64_t *out) {

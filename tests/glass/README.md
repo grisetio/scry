@@ -123,7 +123,7 @@ Flags: `--app PATH` (default `/Applications/Scry.app`), `--scry PATH` (default `
 8. `verdict`: prints the verified capabilities and reports the remaining `unverified` list as a gap.
 9. `busy`: a second daemon (its own state directory) opening the same fixture with the same grant scope must fail with `HOST_LEASE_BUSY`, and the first session must still answer. The second open reuses the session name `local-proof` on purpose: `Scry.app` validates the grant scope before the lease (`AuthGrant.validate` in `apps/ScryApp/Sources/HostAuthorization.swift`), so a different session name would stop at `HOST_AUTH_SCOPE_MISMATCH` and never reach the lease check.
 10. `scope`: the same token on a copy of the fixture at another path must fail with `HOST_AUTH_SCOPE_MISMATCH` and launch nothing.
-11. `revoke`: `scry host revoke --all` must stop the active session. The next `see` must fail with `HOST_AUTH_REVOKED`, and `scry close` then runs.
+11. `revoke`: `scry host revoke <grant-id>` revokes only the proof's own grant ID (captured from `open` / `authorize`, never `--all`) and must stop the active session. The next `see` must fail strictly with `HOST_AUTH_REVOKED`, and `scry close` then runs.
 12. `restart`: `scry host status` must show `Scry.app` still reachable with `lease.state=released` and `busy=false`, ready for the next session.
 
-When a refusal arrives with a different fail-closed code than the one the step targets (for example `HOST_AUTH_SCOPE_MISMATCH` pre-empted by a lease check), the step is reported as a gap with the observed code, not as a pass.
+Phase 1 (`mismatch`) steps report an earlier fail-closed code (for example `HOST_NOT_RUNNING` before `HOST_TARGET_FORBIDDEN`) as a `gap` with the observed code. Phase 2 (`live`) negative controls (`busy`, `scope`, `revoked-see`) are strict and fail unless the exact target code (`HOST_LEASE_BUSY`, `HOST_AUTH_SCOPE_MISMATCH`, `HOST_AUTH_REVOKED`) is returned.

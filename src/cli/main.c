@@ -4,10 +4,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -106,15 +108,44 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
+static bool resolve_expected_daemon(const ScryPeerIdentity *self, char *out_canon, size_t cap) {
+    char raw[SCRY_MAX_PATH];
+    if (self && !self->is_adhoc) {
+        char self_dir[SCRY_MAX_PATH];
+        if (scry_cli_resolve_self_dir(self_dir, sizeof(self_dir)) != 0 ||
+            snprintf(raw, sizeof(raw), "%s/scryd", self_dir) >= (int)sizeof(raw)) {
+            return false;
+        }
+        struct stat st;
+        if (stat(raw, &st) != 0 || !S_ISREG(st.st_mode) || access(raw, X_OK) != 0) {
+            return false;
+        }
+    } else if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, false, raw, sizeof(raw)) != 0) {
+        return false;
+    }
+    char canon[PATH_MAX];
+    if (!realpath(raw, canon)) {
+        return false;
+    }
+    int n = snprintf(out_canon, cap, "%s", canon);
+    return n > 0 && (size_t)n < cap;
+}
+
 static int spawn_and_connect_daemon(
     const char *state_dir,
     const char *sock_path,
     bool pass_explicit_socket,
     char *err_buf,
     size_t err_size) {
+    ScryPeerIdentity self;
+    bool have_self = scry_peer_inspect_self(&self) == 0;
     char daemon_bin[SCRY_MAX_PATH];
-    if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, false, daemon_bin, sizeof(daemon_bin)) != 0) {
-        snprintf(err_buf, err_size, "could not locate scryd binary (set %s or place scryd alongside scry / in PATH)", SCRY_ENV_DAEMON_BIN);
+    if (!resolve_expected_daemon(have_self ? &self : NULL, daemon_bin, sizeof(daemon_bin))) {
+        if (have_self && !self.is_adhoc) {
+            snprintf(err_buf, err_size, "could not locate sibling scryd beside this Team-signed scry");
+        } else {
+            snprintf(err_buf, err_size, "could not locate scryd binary (set %s or place scryd alongside scry / in PATH)", SCRY_ENV_DAEMON_BIN);
+        }
         return -1;
     }
     if (scry_ipc_mkdir_p(state_dir, 0700) != 0) {
@@ -271,9 +302,8 @@ static bool verify_daemon_peer(int fd, char *err, size_t err_size) {
             return false;
         }
     }
-    char expected_bin[SCRY_MAX_PATH], canon[SCRY_MAX_PATH];
-    if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, false, expected_bin, sizeof(expected_bin)) != 0 ||
-        !realpath(expected_bin, canon)) {
+    char canon[SCRY_MAX_PATH];
+    if (!resolve_expected_daemon(&self, canon, sizeof(canon))) {
         snprintf(err, err_size, "cannot resolve the scryd that belongs to this scry; %s", recovery);
         return false;
     }
