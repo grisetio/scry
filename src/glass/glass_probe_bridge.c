@@ -76,22 +76,81 @@ int scry_glass_linebuf_fill(int fd, ScryGlassLineBuf *lb, size_t max_bytes) {
     return (int)n;
 }
 
-int scry_glass_read_line(int fd, ScryGlassLineBuf *lb, size_t max_bytes, int timeout_ms, char **line_out, size_t *len_out) {
+static int read_line_impl(int fd, ScryGlassLineBuf *lb, size_t max_bytes, int timeout_ms, int cancel_fd, char **line_out, size_t *len_out) {
     uint64_t deadline = deadline_after(timeout_ms);
     for (;;) {
         int rc = scry_glass_linebuf_take(lb, line_out, len_out);
         if (rc != 0) return rc;
         if (lb->len > max_bytes) return -E2BIG;
-        struct pollfd p = {fd, POLLIN, 0};
+        struct pollfd p[2] = {{fd, POLLIN, 0}, {cancel_fd, POLLIN, 0}};
+        nfds_t n = cancel_fd >= 0 ? 2 : 1;
         int wait = remaining_ms(deadline);
-        int pr = poll(&p, 1, wait);
+        int pr = poll(p, n, wait);
         if (pr < 0 && errno == EINTR) continue;
         if (pr < 0) return -errno;
+        if (n == 2 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) return -ECANCELED;
         if (pr == 0) return timeout_ms == 0 ? 0 : -ETIMEDOUT;
         rc = scry_glass_linebuf_fill(fd, lb, max_bytes);
         if (rc == 0) return -EPIPE;
         if (rc < 0 && rc != -EAGAIN) return rc;
     }
+}
+
+int scry_glass_read_line(int fd, ScryGlassLineBuf *lb, size_t max_bytes, int timeout_ms, char **line_out, size_t *len_out) {
+    return read_line_impl(fd, lb, max_bytes, timeout_ms, -1, line_out, len_out);
+}
+
+int scry_glass_peek_line(int fd, size_t max_bytes, char **line_out, size_t *len_out) {
+    *line_out = NULL;
+    *len_out = 0;
+    size_t cap = 4096;
+    char *buf = NULL;
+    for (;;) {
+        char *next = realloc(buf, cap);
+        if (!next) {
+            free(buf);
+            return -ENOMEM;
+        }
+        buf = next;
+        ssize_t n = recv(fd, buf, cap, MSG_PEEK);
+        if (n < 0) {
+            int e = errno;
+            free(buf);
+            return (e == EAGAIN || e == EINTR) ? -EAGAIN : -e;
+        }
+        if (n == 0) {
+            free(buf);
+            return 0;
+        }
+        char *nl = memchr(buf, '\n', (size_t)n);
+        size_t len = nl ? (size_t)(nl - buf) : (size_t)n;
+        if (len > max_bytes) {
+            free(buf);
+            return -E2BIG;
+        }
+        if (nl) {
+            buf[len] = '\0';
+            *line_out = buf;
+            *len_out = len;
+            return 1;
+        }
+        if ((size_t)n < cap) {
+            free(buf);
+            return -EAGAIN;
+        }
+        cap *= 2;
+    }
+}
+
+int scry_glass_consume_bytes(int fd, size_t len) {
+    char sink[4096];
+    while (len > 0) {
+        ssize_t n = recv(fd, sink, len < sizeof(sink) ? len : sizeof(sink), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n == 0 ? -EPIPE : -errno;
+        len -= (size_t)n;
+    }
+    return 0;
 }
 
 int scry_glass_write_all(int fd, const char *bytes, size_t len, int timeout_ms) {
@@ -121,7 +180,10 @@ int scry_glass_peer_check(int fd, pid_t *peer_pid_out) {
     if (peer_pid_out) {
         pid_t pid = 0;
         socklen_t plen = sizeof(pid);
-        *peer_pid_out = getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) == 0 ? pid : 0;
+        *peer_pid_out = 0;
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) != 0) return -errno;
+        if (pid <= 0) return -ESRCH;
+        *peer_pid_out = pid;
     }
     return 0;
 }
@@ -169,6 +231,10 @@ void scry_glass_bridge_init(ScryGlassProbeBridge *b) {
     b->fd = -1;
 }
 
+void scry_glass_bridge_expect_sandbox(ScryGlassProbeBridge *b, const char *sandbox_mode) {
+    snprintf(b->expect_sandbox, sizeof(b->expect_sandbox), "%s", sandbox_mode ? sandbox_mode : "");
+}
+
 int scry_glass_bridge_listen(ScryGlassProbeBridge *b, const char *path, char *err, size_t err_cap) {
     scry_glass_bridge_close(b);
     int fd = scry_glass_listen_unix(path, err, err_cap);
@@ -210,7 +276,7 @@ int scry_glass_bridge_connect(ScryGlassProbeBridge *b, const char *path, pid_t e
     b->peer_pid = peer;
     b->listen_mode = false;
     snprintf(b->socket_path, sizeof(b->socket_path), "%s", path);
-    int src = scry_glass_bridge_service(b, expected_pid > 0 ? expected_pid : 0, timeout_ms, err, err_cap);
+    int src = scry_glass_bridge_service(b, expected_pid > 0 ? expected_pid : 0, timeout_ms, -1, err, err_cap);
     if (src == 1) return 0;
     if (src == 0) {
         if (err) snprintf(err, err_cap, "no libscry_probe hello on %s within %d ms", path, timeout_ms);
@@ -249,9 +315,9 @@ static void handle_async(ScryGlassProbeBridge *b, const char *line, size_t len, 
     free(normalized);
 }
 
-static int next_frame(ScryGlassProbeBridge *b, int timeout_ms, char **line, size_t *len, json_t **frame) {
+static int next_frame(ScryGlassProbeBridge *b, int timeout_ms, int cancel_fd, char **line, size_t *len, json_t **frame) {
     *frame = NULL;
-    int rc = scry_glass_read_line(b->fd, &b->line, SCRY_MAX_LINE_BYTES, timeout_ms, line, len);
+    int rc = read_line_impl(b->fd, &b->line, SCRY_MAX_LINE_BYTES, timeout_ms, cancel_fd, line, len);
     if (rc <= 0) return rc;
     *frame = json_loadb(*line, *len, JSON_REJECT_DUPLICATES, NULL);
     if (!json_is_object(*frame)) {
@@ -261,14 +327,26 @@ static int next_frame(ScryGlassProbeBridge *b, int timeout_ms, char **line, size
     return 1;
 }
 
-int scry_glass_bridge_service(ScryGlassProbeBridge *b, pid_t expected_pid, int timeout_ms, char *err, size_t err_cap) {
+static int reject_hello(ScryGlassProbeBridge *b, json_t *frame, char *err, size_t err_cap, const char *text) {
+    if (err) snprintf(err, err_cap, "%s", text);
+    json_decref(frame);
+    scry_glass_bridge_disconnect(b);
+    return -EPROTO;
+}
+
+int scry_glass_bridge_service(ScryGlassProbeBridge *b, pid_t expected_pid, int timeout_ms, int cancel_wake_fd, char *err, size_t err_cap) {
     if (scry_glass_bridge_connected(b)) return 1;
     uint64_t deadline = deadline_after(timeout_ms);
     if (b->fd < 0) {
         if (b->listen_fd < 0) return 0;
-        struct pollfd p = {b->listen_fd, POLLIN, 0};
-        int pr = poll(&p, 1, remaining_ms(deadline));
-        if (pr <= 0) return 0;
+        struct pollfd p[2] = {{b->listen_fd, POLLIN, 0}, {cancel_wake_fd, POLLIN, 0}};
+        nfds_t n = cancel_wake_fd >= 0 ? 2 : 1;
+        int pr = poll(p, n, remaining_ms(deadline));
+        if (n == 2 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (err) snprintf(err, err_cap, "probe attach cancelled");
+            return -ECANCELED;
+        }
+        if (pr <= 0 || !(p[0].revents & POLLIN)) return 0;
         int fd = accept(b->listen_fd, NULL, NULL);
         if (fd < 0) return 0;
         pid_t peer = 0;
@@ -284,10 +362,17 @@ int scry_glass_bridge_service(ScryGlassProbeBridge *b, pid_t expected_pid, int t
     char *line = NULL;
     size_t len = 0;
     json_t *frame = NULL;
-    int rc = next_frame(b, remaining_ms(deadline), &line, &len, &frame);
+    int rc = next_frame(b, remaining_ms(deadline), cancel_wake_fd, &line, &len, &frame);
     if (rc == 0) {
         free(line);
         return 0;
+    }
+    free(line);
+    if (rc == -ECANCELED) {
+        if (err) snprintf(err, err_cap, "probe attach cancelled");
+        json_decref(frame);
+        scry_glass_bridge_disconnect(b);
+        return -ECANCELED;
     }
     const char *type = json_string_value(json_object_get(frame, "type"));
     json_t *pid = json_object_get(frame, "pid");
@@ -295,24 +380,32 @@ int scry_glass_bridge_service(ScryGlassProbeBridge *b, pid_t expected_pid, int t
     bool ok = rc == 1 && frame && json_integer_value(json_object_get(frame, "v")) == SCRY_IPC_VERSION && type &&
               !strcmp(type, "hello") && json_is_integer(pid) && json_integer_value(pid) > 0 &&
               (!protocol || (json_is_string(protocol) && !strcmp(json_string_value(protocol), SCRY_PROBE_PROTOCOL_NAME))) &&
-              (expected_pid <= 0 || json_integer_value(pid) == expected_pid) &&
-              (b->peer_pid <= 0 || json_integer_value(pid) == b->peer_pid);
-    free(line);
-    if (ok && json_is_true(json_object_get(frame, "offscreen"))) {
-        if (err) snprintf(err, err_cap, "probe reports offscreen=true; launch target with SCRY_PROBE_DISABLE_OFFSCREEN=1 for stage=glass");
-        json_decref(frame);
-        scry_glass_bridge_disconnect(b);
-        return -EPROTO;
-    }
+              b->peer_pid > 0 && json_integer_value(pid) == b->peer_pid &&
+              (expected_pid <= 0 || json_integer_value(pid) == expected_pid);
+    char text[SCRY_MAX_TEXT];
     if (!ok) {
-        if (err) {
-            snprintf(err, err_cap, "invalid libscry_probe hello (pid %lld, peer %d, expected %d)",
-                     (long long)json_integer_value(pid), (int)b->peer_pid, (int)expected_pid);
-        }
-        json_decref(frame);
-        scry_glass_bridge_disconnect(b);
-        return -EPROTO;
+        snprintf(text, sizeof(text), "invalid libscry_probe hello (pid %lld, peer %d, expected %d)", (long long)json_integer_value(pid),
+                 (int)b->peer_pid, (int)expected_pid);
+        return reject_hello(b, frame, err, err_cap, text);
     }
+    json_t *offscreen = json_object_get(frame, "offscreen");
+    if (!json_is_boolean(offscreen)) {
+        return reject_hello(b, frame, err, err_cap,
+                            "probe hello lacks an explicit offscreen=false; launch target with SCRY_PROBE_DISABLE_OFFSCREEN=1 for stage=glass");
+    }
+    if (json_is_true(offscreen)) {
+        return reject_hello(b, frame, err, err_cap, "probe reports offscreen=true; launch target with SCRY_PROBE_DISABLE_OFFSCREEN=1 for stage=glass");
+    }
+    const char *sandbox = json_string_value(json_object_get(frame, "sandbox"));
+    bool interpose = json_is_true(json_object_get(frame, "posix_interpose"));
+    char why[SCRY_MAX_TEXT] = "";
+    if (b->expect_sandbox[0] && !scry_glass_sandbox_hello_matches(b->expect_sandbox, sandbox, interpose, why, sizeof(why))) {
+        snprintf(text, sizeof(text), "probe sandbox mismatch: %s", why);
+        return reject_hello(b, frame, err, err_cap, text);
+    }
+    snprintf(b->sandbox_mode, sizeof(b->sandbox_mode), "%s", sandbox ? sandbox : "");
+    b->posix_interpose = interpose;
+    b->sandbox_enforced = b->expect_sandbox[0] && scry_glass_sandbox_mode_requires_probe(b->expect_sandbox);
     b->hello = frame;
     return 1;
 }
@@ -339,6 +432,7 @@ json_t *scry_glass_bridge_call(
     json_t *params,
     uint64_t action_id,
     int timeout_ms,
+    int cancel_wake_fd,
     char *code,
     size_t code_cap,
     char *msg,
@@ -381,10 +475,15 @@ json_t *scry_glass_bridge_call(
         char *raw = NULL;
         size_t raw_len = 0;
         json_t *frame = NULL;
-        int rc = next_frame(b, wait, &raw, &raw_len, &frame);
+        int rc = next_frame(b, wait, cancel_wake_fd, &raw, &raw_len, &frame);
         if (rc == 0 || rc == -ETIMEDOUT) {
             free(raw);
             break;
+        }
+        if (rc == -ECANCELED) {
+            free(raw);
+            scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CANCELLED, "session cancelled during probe %s", op);
+            return NULL;
         }
         if (rc < 0) {
             scry_glass_bridge_disconnect(b);
@@ -443,7 +542,7 @@ int scry_glass_bridge_drain(ScryGlassProbeBridge *b) {
         char *raw = NULL;
         size_t raw_len = 0;
         json_t *frame = NULL;
-        int rc = next_frame(b, 0, &raw, &raw_len, &frame);
+        int rc = next_frame(b, 0, -1, &raw, &raw_len, &frame);
         if (rc == 0) {
             free(raw);
             break;
@@ -469,6 +568,9 @@ void scry_glass_bridge_disconnect(ScryGlassProbeBridge *b) {
     b->peer_pid = 0;
     json_decref(b->hello);
     b->hello = NULL;
+    b->sandbox_enforced = false;
+    b->posix_interpose = false;
+    b->sandbox_mode[0] = '\0';
     scry_glass_linebuf_free(&b->line);
 }
 
@@ -481,11 +583,17 @@ void scry_glass_bridge_close(ScryGlassProbeBridge *b) {
 }
 
 json_t *scry_glass_bridge_status_json(const ScryGlassProbeBridge *b) {
-    return json_pack("{s:b,s:s,s:s,s:I,s:b,s:b,s:b,s:I,s:I,s:I,s:I,s:I}", "connected", scry_glass_bridge_connected(b),
+    json_t *out = json_pack("{s:b,s:s,s:s,s:I,s:b,s:b,s:b,s:I,s:I,s:I,s:I,s:I}", "connected", scry_glass_bridge_connected(b),
                      "mode", b->listen_mode ? "listen" : "connect", "socket", b->socket_path, "peer_pid",
                      (json_int_t)b->peer_pid, "ca_commits_observed", b->ca_commits_observed, "schedule_observed",
                      b->schedule_observed, "modals_observed", b->modals_observed, "frames_forwarded",
                      (json_int_t)b->frames_forwarded, "frames_rejected", (json_int_t)b->frames_rejected, "stale_replies",
                      (json_int_t)b->stale_replies, "sink_dropped_frames", (json_int_t)b->sink_dropped_frames,
                      "probe_dropped_frames", (json_int_t)b->probe_dropped_frames);
+    if (!out) return NULL;
+    json_object_set_new(out, "sandbox", json_string(b->sandbox_mode));
+    json_object_set_new(out, "expected_sandbox", json_string(b->expect_sandbox));
+    json_object_set_new(out, "sandbox_enforced", json_boolean(b->sandbox_enforced));
+    json_object_set_new(out, "posix_interpose", json_boolean(b->posix_interpose));
+    return out;
 }

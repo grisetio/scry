@@ -220,7 +220,7 @@ class MockProbe:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(self.path)
             sock.settimeout(0.02)
-            hello = {"v": 1, "type": "hello", "protocol": "scry-probe", "pid": os.getpid(), "capabilities": 4095, "stages": ["layout"]}
+            hello = {"v": 1, "type": "hello", "protocol": "scry-probe", "pid": os.getpid(), "capabilities": 4095, "stages": ["layout"], "offscreen": False}
             sock.sendall(json.dumps(hello).encode() + b"\n")
             self.connected.set()
             buf = b""

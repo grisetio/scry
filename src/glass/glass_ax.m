@@ -29,9 +29,34 @@ typedef struct {
     bool popover;
     bool statusbar;
     bool modal;
+    bool cancelled;
 } ScryWalk;
 
+void scry_glass_ax_set_timeout(AXUIElementRef elem) {
+    if (elem && CFGetTypeID(elem) == AXUIElementGetTypeID()) AXUIElementSetMessagingTimeout(elem, SCRY_GLASS_AX_TIMEOUT_S);
+}
+
+static bool pid_alive(pid_t pid) {
+    return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
+}
+
+bool scry_glass_bound_identity_valid(ScryGlassDaemon *d) {
+    if (d->bound_pid <= 1 || d->target_lost || !pid_alive(d->bound_pid)) return false;
+    char path[SCRY_MAX_PATH];
+    uint64_t sec = 0, usec = 0;
+    if (scry_proc_identity(d->bound_pid, path, sizeof(path), &sec, &usec) != 0) return false;
+    return sec == d->bound_start_sec && usec == d->bound_start_usec && d->bound_binary[0] && !strcmp(path, d->bound_binary);
+}
+
 pid_t scry_glass_resolve_target(ScryGlassDaemon *d) {
+    if (d->embedded_host) {
+        if (scry_glass_bound_identity_valid(d)) {
+            d->target_pid = d->bound_pid;
+            return d->bound_pid;
+        }
+        if (d->bound_pid > 0) d->target_lost = true;
+        return -1;
+    }
     pid_t resolved = -1;
     if (d->target_pid > 0) {
         if (kill(d->target_pid, 0) == 0 || errno == EPERM) {
@@ -83,8 +108,22 @@ const ScryGlassRefEntry *scry_glass_ref_lookup(const ScryGlassDaemon *d, const c
 
 static CFTypeRef copy_attr(AXUIElementRef e, CFStringRef attr) {
     CFTypeRef v = NULL;
+    scry_glass_ax_set_timeout(e);
     if (AXUIElementCopyAttributeValue(e, attr, &v) != kAXErrorSuccess) return NULL;
+    if (v && CFGetTypeID(v) == AXUIElementGetTypeID()) scry_glass_ax_set_timeout((AXUIElementRef)v);
+    if (v && CFGetTypeID(v) == CFArrayGetTypeID()) {
+        for (CFIndex i = 0; i < CFArrayGetCount(v); i++) {
+            CFTypeRef item = CFArrayGetValueAtIndex(v, i);
+            if (item && CFGetTypeID(item) == AXUIElementGetTypeID()) scry_glass_ax_set_timeout((AXUIElementRef)item);
+        }
+    }
     return v;
+}
+
+static AXUIElementRef create_app_element(pid_t pid) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    scry_glass_ax_set_timeout(app);
+    return app;
 }
 
 static NSString *string_attr(AXUIElementRef e, CFStringRef attr) {
@@ -246,14 +285,19 @@ static void emit(ScryWalk *w, AXUIElementRef e, NSString *role, NSString *subrol
 
 static bool is_control_role(NSString *role) {
     static NSSet *controls;
-    if (!controls) {
-        controls = [NSSet setWithArray:@[@"AXButton", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton", @"AXMenuButton",
-                                         @"AXDisclosureTriangle", @"AXSlider", @"AXTextField", @"AXComboBox", @"AXLink"]];
-    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      controls = [NSSet setWithArray:@[@"AXButton", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton", @"AXMenuButton",
+                                       @"AXDisclosureTriangle", @"AXSlider", @"AXTextField", @"AXComboBox", @"AXLink"]];
+    });
     return [controls containsObject:role];
 }
 
 static void visit(ScryWalk *w, AXUIElementRef e, unsigned depth, NSString *inherit_id, NSString *inherit_title, bool in_extras) {
+    if (atomic_load(&w->d->cancelled)) {
+        w->cancelled = true;
+        return;
+    }
     if (depth > SCRY_GLASS_MAX_DEPTH || w->count >= SCRY_GLASS_MAX_ELEMENTS) {
         w->limit_hit = true;
         return;
@@ -403,13 +447,15 @@ json_t *scry_glass_ax_see(ScryGlassDaemon *d, json_t *params, char *code, size_t
     load_slabs(&w);
     json_t *probe = NULL;
     char pcode[64] = "", pmsg[SCRY_MAX_TEXT] = "";
-    if (grey) probe = scry_glass_bridge_call(&d->bridge, "see", NULL, d->active_action_id, SCRY_GLASS_PROBE_TIMEOUT_MS, pcode, sizeof(pcode), pmsg, sizeof(pmsg));
+    if (grey) {
+        probe = scry_glass_bridge_call(&d->bridge, "see", NULL, d->active_action_id, SCRY_GLASS_PROBE_TIMEOUT_MS, scry_glass_daemon_cancel_fd(d), pcode,
+                                       sizeof(pcode), pmsg, sizeof(pmsg));
+    }
     const char *source = "ax";
     size_t merged = 0;
     size_t windows_seen = 0;
     if (trusted) {
-        AXUIElementRef app = AXUIElementCreateApplication(pid);
-        AXUIElementSetMessagingTimeout(app, 1.0f);
+        AXUIElementRef app = create_app_element(pid);
         w.focused = copy_attr(app, kAXFocusedUIElementAttribute);
         CFTypeRef windows = copy_attr(app, kAXWindowsAttribute);
         if (windows && CFGetTypeID(windows) == CFArrayGetTypeID()) {
@@ -443,6 +489,12 @@ json_t *scry_glass_ax_see(ScryGlassDaemon *d, json_t *params, char *code, size_t
         d->ref_count = w.count;
     }
     free(w.slabs);
+    if (w.cancelled || !scry_glass_session_gate(d, code, code_cap, msg, msg_cap)) {
+        json_decref(w.elements);
+        json_decref(probe);
+        if (w.cancelled && !code[0]) scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CANCELLED, "see cancelled");
+        return NULL;
+    }
     if (!trusted && !probe) {
         json_decref(w.elements);
         scry_glass_set_error(code, code_cap, msg, msg_cap, pcode[0] ? pcode : SCRY_GLASS_ERR_PROBE_BRIDGE, "%s",
@@ -498,7 +550,7 @@ int scry_glass_ax_focus_target(ScryGlassDaemon *d) {
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     bool activated = app && [app activateWithOptions:NSApplicationActivateAllWindows];
     if (!AXIsProcessTrusted()) return activated ? 0 : -1;
-    AXUIElementRef ax = AXUIElementCreateApplication(pid);
+    AXUIElementRef ax = create_app_element(pid);
     AXUIElementRef win = copy_target_window(ax);
     if (win) {
         AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
@@ -514,8 +566,8 @@ pid_t scry_glass_focused_pid(void) {
     if (AXIsProcessTrusted()) {
         AXUIElementRef sys = AXUIElementCreateSystemWide();
         if (sys) {
-            AXUIElementSetMessagingTimeout(sys, 0.5f);
-            CFTypeRef app = copy_attr(sys, kAXFocusedApplicationAttribute);
+            CFTypeRef app = NULL;
+            if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &app) != kAXErrorSuccess) app = NULL;
             if (app && CFGetTypeID(app) == AXUIElementGetTypeID() && AXUIElementGetPid((AXUIElementRef)app, &pid) != kAXErrorSuccess) pid = 0;
             if (app) CFRelease(app);
             CFRelease(sys);
@@ -622,8 +674,7 @@ void scry_glass_check_capture_surfaces(ScryGlassDaemon *d, bool *popover_in_rect
         CFRelease(list);
     }
     if (!AXIsProcessTrusted()) return;
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    AXUIElementSetMessagingTimeout(app, 0.5f);
+    AXUIElementRef app = create_app_element(pid);
     CFTypeRef windows = copy_attr(app, kAXWindowsAttribute);
     size_t budget = 512;
     if (windows && CFGetTypeID(windows) == CFArrayGetTypeID()) {
@@ -673,8 +724,7 @@ json_t *scry_glass_ax_resize(ScryGlassDaemon *d, json_t *params, char *code, siz
         return NULL;
     }
     scry_glass_ax_focus_target(d);
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    AXUIElementSetMessagingTimeout(app, 1.0f);
+    AXUIElementRef app = create_app_element(pid);
     AXUIElementRef win = copy_target_window(app);
     CFRelease(app);
     if (!win) {
@@ -696,7 +746,7 @@ json_t *scry_glass_ax_resize(ScryGlassDaemon *d, json_t *params, char *code, siz
     bool ok = true;
     int steps = json_is_true(json_object_get(params, "sweep")) ? 8 : 1;
     for (int i = 1; i <= steps && ok; i++) {
-        if (i > 1 && !scry_glass_hid_gate(d, code, code_cap, msg, msg_cap)) {
+        if ((i > 1 && !scry_glass_hid_gate(d, code, code_cap, msg, msg_cap)) || !scry_glass_session_gate(d, code, code_cap, msg, msg_cap)) {
             ok = false;
             break;
         }
@@ -769,8 +819,7 @@ int scry_glass_ax_modal_button(
     }
     pid_t pid = scry_glass_resolve_target(d);
     if (pid <= 0) return scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_TARGET_MISSING, "no running target");
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    AXUIElementSetMessagingTimeout(app, 1.0f);
+    AXUIElementRef app = create_app_element(pid);
     AXUIElementRef modal = copy_modal(app);
     CFRelease(app);
     if (!modal) return scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_TARGET_MISSING, "no modal sheet or dialog is open");

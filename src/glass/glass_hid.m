@@ -3,8 +3,11 @@
 
 #include "glass_internal.h"
 
+#include <errno.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -52,14 +55,10 @@ static const ScryKeyName KEYS[] = {
     {"up", 126},    {"minus", 27},     {"equal", 24},     {"comma", 43},  {"period", 47},  {"slash", 44},
 };
 
-static CGEventSourceRef g_source;
-static pthread_mutex_t g_hid_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_buttons;
-static uint32_t g_modifiers;
-static CFMachPortRef g_tap;
-static CFRunLoopRef g_tap_loop;
-static pthread_t g_tap_thread;
-static dispatch_semaphore_t g_tap_started;
+#define SOURCE(d) ((CGEventSourceRef)(d)->hid_source)
+#define TAP_START_TIMEOUT_NS (2ULL * NSEC_PER_SEC)
+
+static const CGEventMask KEYBOARD_EVENTS = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
 
 void scry_glass_tcc_preflight(ScryGlassTccState *tcc) {
     tcc->screen_recording = CGPreflightScreenCaptureAccess();
@@ -74,20 +73,28 @@ bool scry_glass_ax_trusted(void) {
 }
 
 int scry_glass_hid_init(ScryGlassDaemon *d, char *err, size_t err_cap) {
-    (void)d;
-    if (g_source) return 0;
-    g_source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    if (!g_source) {
+    if (d->hid_source) return 0;
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    if (!source) {
         snprintf(err, err_cap, "CGEventSourceCreate(kCGEventSourceStateHIDSystemState) failed");
         return -1;
     }
-    CGEventSourceSetUserData(g_source, SCRY_GLASS_EVENT_SOURCE_MAGIC);
-    CGEventSourceSetLocalEventsSuppressionInterval(g_source, 0.0);
-    CGEventSourceSetLocalEventsFilterDuringSuppressionState(g_source, kCGEventFilterMaskPermitAllEvents,
+    CGEventSourceSetUserData(source, SCRY_GLASS_EVENT_SOURCE_MAGIC);
+    CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+    CGEventSourceSetLocalEventsFilterDuringSuppressionState(source, kCGEventFilterMaskPermitAllEvents,
                                                             kCGEventSuppressionStateSuppressionInterval);
-    CGEventSourceSetLocalEventsFilterDuringSuppressionState(g_source, kCGEventFilterMaskPermitAllEvents,
+    CGEventSourceSetLocalEventsFilterDuringSuppressionState(source, kCGEventFilterMaskPermitAllEvents,
                                                             kCGEventSuppressionStateRemoteMouseDrag);
+    d->hid_source = (void *)source;
     return 0;
+}
+
+void scry_glass_hid_destroy(ScryGlassDaemon *d) {
+    scry_glass_hid_release_held(d);
+    pthread_mutex_lock(&d->hid_lock);
+    if (d->hid_source) CFRelease((CGEventSourceRef)d->hid_source);
+    d->hid_source = NULL;
+    pthread_mutex_unlock(&d->hid_lock);
 }
 
 static void note_held(ScryGlassDaemon *d, uint32_t buttons, uint32_t modifiers) {
@@ -169,21 +176,22 @@ static bool key_named(const char *name, CGKeyCode *key) {
 }
 
 void scry_glass_hid_release_held(ScryGlassDaemon *d) {
-    pthread_mutex_lock(&g_hid_lock);
-    uint32_t buttons = g_buttons, modifiers = g_modifiers;
-    g_buttons = 0;
-    g_modifiers = 0;
-    if (g_source && (buttons || modifiers)) {
+    pthread_mutex_lock(&d->hid_lock);
+    uint32_t buttons = d->hid_buttons, modifiers = d->hid_modifiers;
+    d->hid_buttons = 0;
+    d->hid_modifiers = 0;
+    CGEventSourceRef source = SOURCE(d);
+    if (source && (buttons || modifiers)) {
         CGPoint at = cursor_location();
-        if (buttons & BUTTON_LEFT) post_locked(CGEventCreateMouseEvent(g_source, kCGEventLeftMouseUp, at, kCGMouseButtonLeft));
-        if (buttons & BUTTON_RIGHT) post_locked(CGEventCreateMouseEvent(g_source, kCGEventRightMouseUp, at, kCGMouseButtonRight));
+        if (buttons & BUTTON_LEFT) post_locked(CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, at, kCGMouseButtonLeft));
+        if (buttons & BUTTON_RIGHT) post_locked(CGEventCreateMouseEvent(source, kCGEventRightMouseUp, at, kCGMouseButtonRight));
         for (uint32_t bit = 1; bit <= (1u << 4); bit <<= 1) {
             const ScryModifier *m = (modifiers & bit) ? modifier_for_bit(bit) : NULL;
-            if (m) post_locked(CGEventCreateKeyboardEvent(g_source, m->key, false));
+            if (m) post_locked(CGEventCreateKeyboardEvent(source, m->key, false));
         }
     }
-    pthread_mutex_unlock(&g_hid_lock);
-    if (buttons || modifiers) note_held(d, 0, 0);
+    pthread_mutex_unlock(&d->hid_lock);
+    note_held(d, 0, 0);
 }
 
 static void pause_now(ScryGlassDaemon *d) {
@@ -203,7 +211,7 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
         scry_glass_lease_on_tap_disabled(&d->lease, now);
         pthread_mutex_unlock(&d->lease_mutex);
         if (held) pause_now(d);
-        if (g_tap) CGEventTapEnable(g_tap, true);
+        if (d->tap_port && !atomic_load(&d->tap_stop)) CGEventTapEnable((CFMachPortRef)d->tap_port, true);
         return event;
     }
     int64_t user_data = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
@@ -217,56 +225,150 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
     return event;
 }
 
+static void tap_signal(ScryGlassDaemon *d, ScryGlassTapStartState state) {
+    pthread_mutex_lock(&d->tap_start_mu);
+    d->tap_start_state = state;
+    pthread_cond_broadcast(&d->tap_start_cv);
+    pthread_mutex_unlock(&d->tap_start_mu);
+}
+
 static void *tap_thread_main(void *arg) {
-    (void)arg;
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_tap, 0);
-    g_tap_loop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
-    if (source) CFRunLoopAddSource(g_tap_loop, source, kCFRunLoopCommonModes);
-    CGEventTapEnable(g_tap, true);
-    dispatch_semaphore_signal(g_tap_started);
-    if (source) CFRunLoopRun();
-    if (source) {
-        CFRunLoopRemoveSource(g_tap_loop, source, kCFRunLoopCommonModes);
-        CFRelease(source);
+    ScryGlassDaemon *d = arg;
+    CFMachPortRef port = (CFMachPortRef)d->tap_port;
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
+    if (!source) {
+        tap_signal(d, SCRY_GLASS_TAP_FAILED);
+        return NULL;
     }
+    CFRunLoopRef loop = CFRunLoopGetCurrent();
+    CFRunLoopAddSource(loop, source, kCFRunLoopCommonModes);
+    atomic_store(&d->tap_loop, (void *)loop);
+    CGEventTapEnable(port, true);
+    bool installed = CFRunLoopContainsSource(loop, source, kCFRunLoopDefaultMode) && CGEventTapIsEnabled(port);
+    tap_signal(d, installed ? SCRY_GLASS_TAP_READY : SCRY_GLASS_TAP_FAILED);
+    while (installed && !atomic_load(&d->tap_stop)) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+    CGEventTapEnable(port, false);
+    atomic_store(&d->tap_loop, NULL);
+    CFRunLoopRemoveSource(loop, source, kCFRunLoopCommonModes);
+    CFRelease(source);
     return NULL;
 }
 
+static uint64_t verified_tap_mask(bool *found) {
+    *found = false;
+    uint32_t count = 0;
+    if (CGGetEventTapList(0, NULL, &count) != kCGErrorSuccess || count == 0 || count > 4096) return 0;
+    CGEventTapInformation *list = calloc(count, sizeof(*list));
+    if (!list) return 0;
+    uint64_t mask = 0;
+    uint32_t got = 0;
+    if (CGGetEventTapList(count, list, &got) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < got && i < count; i++) {
+            if (list[i].tappingProcess != getpid() || !list[i].enabled || list[i].options != kCGEventTapOptionListenOnly) continue;
+            mask |= list[i].eventsOfInterest;
+            *found = true;
+        }
+    }
+    free(list);
+    return mask;
+}
+
+static void tap_join_locked(ScryGlassDaemon *d) {
+    if (!d->tap_thread_live) return;
+    atomic_store(&d->tap_stop, true);
+    if (d->tap_port) CGEventTapEnable((CFMachPortRef)d->tap_port, false);
+    CFRunLoopRef loop = (CFRunLoopRef)atomic_load(&d->tap_loop);
+    if (loop) {
+        CFRunLoopStop(loop);
+        CFRunLoopWakeUp(loop);
+    }
+    pthread_join(d->tap_thread, NULL);
+    d->tap_thread_live = false;
+    atomic_store(&d->tap_loop, NULL);
+}
+
+static void tap_release_locked(ScryGlassDaemon *d) {
+    tap_join_locked(d);
+    if (d->tap_port) CFRelease((CFMachPortRef)d->tap_port);
+    d->tap_port = NULL;
+    d->tap_running = false;
+    d->tap_keyboard_verified = false;
+    d->tap_events_of_interest = 0;
+    pthread_mutex_lock(&d->tap_start_mu);
+    d->tap_start_state = SCRY_GLASS_TAP_IDLE;
+    pthread_mutex_unlock(&d->tap_start_mu);
+}
+
+static int tap_fail_locked(ScryGlassDaemon *d, char *err, size_t err_cap, const char *text) {
+    tap_release_locked(d);
+    snprintf(err, err_cap, "%s", text);
+    snprintf(d->tap_error, sizeof(d->tap_error), "%s", text);
+    return -1;
+}
+
 int scry_glass_tap_start(ScryGlassDaemon *d, char *err, size_t err_cap) {
-    if (g_tap) return 0;
+    pthread_mutex_lock(&d->tap_lock);
+    if (d->tap_running) {
+        pthread_mutex_unlock(&d->tap_lock);
+        return 0;
+    }
+    tap_release_locked(d);
     CGEventMask mask = CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventLeftMouseDown) |
                        CGEventMaskBit(kCGEventLeftMouseUp) | CGEventMaskBit(kCGEventRightMouseDown) |
                        CGEventMaskBit(kCGEventRightMouseUp) | CGEventMaskBit(kCGEventOtherMouseDown) |
                        CGEventMaskBit(kCGEventOtherMouseUp) | CGEventMaskBit(kCGEventLeftMouseDragged) |
                        CGEventMaskBit(kCGEventRightMouseDragged) | CGEventMaskBit(kCGEventOtherMouseDragged) |
-                       CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventKeyDown) |
-                       CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
-    g_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly, mask, tap_callback, d);
-    if (!g_tap) {
-        snprintf(err, err_cap, "CGEventTapCreate(listen-only session tap) failed; Input Monitoring is required");
-        snprintf(d->tap_error, sizeof(d->tap_error), "%s", err);
-        scry_glass_tap_refresh(d);
-        return -1;
+                       CGEventMaskBit(kCGEventScrollWheel) | KEYBOARD_EVENTS;
+    CFMachPortRef port = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly, mask, tap_callback, d);
+    int rc = 0;
+    if (!port) {
+        rc = tap_fail_locked(d, err, err_cap, "CGEventTapCreate(listen-only session tap) failed; Input Monitoring is required");
+    } else {
+        d->tap_port = (void *)port;
+        atomic_store(&d->tap_stop, false);
+        pthread_mutex_lock(&d->tap_start_mu);
+        d->tap_start_state = SCRY_GLASS_TAP_STARTING;
+        pthread_mutex_unlock(&d->tap_start_mu);
+        if (pthread_create(&d->tap_thread, NULL, tap_thread_main, d) != 0) {
+            rc = tap_fail_locked(d, err, err_cap, "cannot start event tap thread");
+        } else {
+            d->tap_thread_live = true;
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            uint64_t ns = (uint64_t)until.tv_nsec + TAP_START_TIMEOUT_NS;
+            until.tv_sec += (time_t)(ns / NSEC_PER_SEC);
+            until.tv_nsec = (long)(ns % NSEC_PER_SEC);
+            pthread_mutex_lock(&d->tap_start_mu);
+            while (d->tap_start_state == SCRY_GLASS_TAP_STARTING) {
+                if (pthread_cond_timedwait(&d->tap_start_cv, &d->tap_start_mu, &until) == ETIMEDOUT) break;
+            }
+            ScryGlassTapStartState state = d->tap_start_state;
+            pthread_mutex_unlock(&d->tap_start_mu);
+            if (state != SCRY_GLASS_TAP_READY) {
+                rc = tap_fail_locked(d, err, err_cap, state == SCRY_GLASS_TAP_STARTING ? "event tap thread did not install its run-loop source within 2 s"
+                                                                                       : "event tap run-loop source could not be installed");
+            } else {
+                bool found = false;
+                uint64_t actual = verified_tap_mask(&found);
+                d->tap_events_of_interest = actual;
+                d->tap_keyboard_verified = found && (actual & KEYBOARD_EVENTS) == KEYBOARD_EVENTS;
+                d->tap_running = true;
+                d->tap_error[0] = '\0';
+                if (!found) snprintf(d->tap_error, sizeof(d->tap_error), "event tap installed but not listed by CGGetEventTapList; keyboard coverage unverified");
+                else if (!d->tap_keyboard_verified) snprintf(d->tap_error, sizeof(d->tap_error), "event tap mask 0x%llx lacks keyboard events", (unsigned long long)actual);
+            }
+        }
     }
-    g_tap_started = dispatch_semaphore_create(0);
-    if (pthread_create(&g_tap_thread, NULL, tap_thread_main, d) != 0) {
-        CFRelease(g_tap);
-        g_tap = NULL;
-        snprintf(err, err_cap, "cannot start event tap thread");
-        snprintf(d->tap_error, sizeof(d->tap_error), "%s", err);
-        scry_glass_tap_refresh(d);
-        return -1;
-    }
-    dispatch_semaphore_wait(g_tap_started, dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC));
-    d->tap_running = true;
-    d->tap_error[0] = '\0';
+    pthread_mutex_unlock(&d->tap_lock);
     scry_glass_tap_refresh(d);
-    return 0;
+    return rc;
 }
 
 void scry_glass_tap_refresh(ScryGlassDaemon *d) {
-    bool active = g_tap && CGEventTapIsEnabled(g_tap);
-    bool covered = active && CGPreflightListenEventAccess();
+    pthread_mutex_lock(&d->tap_lock);
+    bool active = d->tap_running && d->tap_port && CGEventTapIsEnabled((CFMachPortRef)d->tap_port);
+    bool covered = active && d->tap_keyboard_verified && CGPreflightListenEventAccess();
+    pthread_mutex_unlock(&d->tap_lock);
     pthread_mutex_lock(&d->lease_mutex);
     bool was_active = d->lease.state == SCRY_LEASE_ACTIVE;
     scry_glass_lease_set_tap_status(&d->lease, active, covered, scry_glass_now_monotonic_ns());
@@ -275,19 +377,25 @@ void scry_glass_tap_refresh(ScryGlassDaemon *d) {
     if (paused) pause_now(d);
 }
 
+bool scry_glass_tap_demonstrated(ScryGlassDaemon *d) {
+    pthread_mutex_lock(&d->tap_lock);
+    bool out = d->tap_running && d->tap_keyboard_verified && d->tap_port && CGEventTapIsEnabled((CFMachPortRef)d->tap_port);
+    pthread_mutex_unlock(&d->tap_lock);
+    return out;
+}
+
 void scry_glass_tap_stop(ScryGlassDaemon *d) {
-    if (!g_tap) return;
-    CGEventTapEnable(g_tap, false);
-    if (g_tap_loop) CFRunLoopStop(g_tap_loop);
-    pthread_join(g_tap_thread, NULL);
-    if (g_tap_loop) CFRelease(g_tap_loop);
-    g_tap_loop = NULL;
-    CFRelease(g_tap);
-    g_tap = NULL;
-    d->tap_running = false;
+    scry_glass_hid_release_held(d);
+    pthread_mutex_lock(&d->tap_lock);
+    tap_release_locked(d);
+    pthread_mutex_unlock(&d->tap_lock);
+    pthread_mutex_lock(&d->lease_mutex);
+    scry_glass_lease_set_tap_status(&d->lease, false, false, scry_glass_now_monotonic_ns());
+    pthread_mutex_unlock(&d->lease_mutex);
 }
 
 static bool step_gate(ScryGlassDaemon *d, char *code, size_t code_cap, char *msg, size_t msg_cap) {
+    if (!scry_glass_session_gate(d, code, code_cap, msg, msg_cap)) return false;
     if (d->mode != SCRY_GLASS_MODE_HOST_LEASE) return true;
     if (atomic_load(&d->cancel_gesture)) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_HOST_LEASE_PAUSED,
@@ -301,12 +409,13 @@ static bool step_gate(ScryGlassDaemon *d, char *code, size_t code_cap, char *msg
 }
 
 bool scry_glass_hid_gate(ScryGlassDaemon *d, char *code, size_t code_cap, char *msg, size_t msg_cap) {
-    if (!g_source) {
+    if (!d->hid_source) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_HID_FAILED, "HID event source is not initialized");
         return false;
     }
     if (d->mode == SCRY_GLASS_MODE_HOST_LEASE) scry_glass_tap_refresh(d);
-    return step_gate(d, code, code_cap, msg, msg_cap);
+    if (!step_gate(d, code, code_cap, msg, msg_cap)) return false;
+    return scry_glass_availability_gate(d, code, code_cap, msg, msg_cap);
 }
 
 static bool hold(ScryGlassDaemon *d, uint64_t ms, char *code, size_t code_cap, char *msg, size_t msg_cap) {
@@ -320,52 +429,54 @@ static bool hold(ScryGlassDaemon *d, uint64_t ms, char *code, size_t code_cap, c
     }
 }
 
-static void post_mouse(CGEventType type, CGPoint at, CGMouseButton button, CGEventFlags flags, int64_t clicks, uint32_t set, uint32_t clear) {
-    pthread_mutex_lock(&g_hid_lock);
-    CGEventRef ev = CGEventCreateMouseEvent(g_source, type, at, button);
+static void post_mouse(ScryGlassDaemon *d, CGEventType type, CGPoint at, CGMouseButton button, CGEventFlags flags, int64_t clicks, uint32_t set,
+                       uint32_t clear) {
+    pthread_mutex_lock(&d->hid_lock);
+    CGEventRef ev = CGEventCreateMouseEvent(SOURCE(d), type, at, button);
     if (ev) {
         CGEventSetFlags(ev, flags);
         if (clicks > 0) CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clicks);
     }
     post_locked(ev);
-    g_buttons = (g_buttons | set) & ~clear;
-    pthread_mutex_unlock(&g_hid_lock);
+    d->hid_buttons = (d->hid_buttons | set) & ~clear;
+    pthread_mutex_unlock(&d->hid_lock);
 }
 
-static void post_key(CGKeyCode key, bool down, CGEventFlags flags, const UniChar *chars, UniCharCount count, uint32_t set, uint32_t clear) {
-    pthread_mutex_lock(&g_hid_lock);
-    CGEventRef ev = CGEventCreateKeyboardEvent(g_source, key, down);
+static void post_key(ScryGlassDaemon *d, CGKeyCode key, bool down, CGEventFlags flags, const UniChar *chars, UniCharCount count, uint32_t set,
+                     uint32_t clear) {
+    pthread_mutex_lock(&d->hid_lock);
+    CGEventRef ev = CGEventCreateKeyboardEvent(SOURCE(d), key, down);
     if (ev) {
         CGEventSetFlags(ev, flags);
         if (chars && count) CGEventKeyboardSetUnicodeString(ev, count, chars);
     }
     post_locked(ev);
-    g_modifiers = (g_modifiers | set) & ~clear;
-    pthread_mutex_unlock(&g_hid_lock);
+    d->hid_modifiers = (d->hid_modifiers | set) & ~clear;
+    pthread_mutex_unlock(&d->hid_lock);
 }
 
-static void post_scroll(int32_t dy, int32_t dx, int64_t phase, int64_t momentum) {
-    pthread_mutex_lock(&g_hid_lock);
-    CGEventRef ev = CGEventCreateScrollWheelEvent2(g_source, kCGScrollEventUnitPixel, 2, dy, dx, 0);
+static void post_scroll(ScryGlassDaemon *d, int32_t dy, int32_t dx, int64_t phase, int64_t momentum) {
+    pthread_mutex_lock(&d->hid_lock);
+    CGEventRef ev = CGEventCreateScrollWheelEvent2(SOURCE(d), kCGScrollEventUnitPixel, 2, dy, dx, 0);
     if (ev) {
         if (phase) CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, phase);
         if (momentum) CGEventSetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase, momentum);
     }
     post_locked(ev);
-    pthread_mutex_unlock(&g_hid_lock);
+    pthread_mutex_unlock(&d->hid_lock);
 }
 
-static uint32_t held_buttons(void) {
-    pthread_mutex_lock(&g_hid_lock);
-    uint32_t b = g_buttons;
-    pthread_mutex_unlock(&g_hid_lock);
+static uint32_t held_buttons(ScryGlassDaemon *d) {
+    pthread_mutex_lock(&d->hid_lock);
+    uint32_t b = d->hid_buttons;
+    pthread_mutex_unlock(&d->hid_lock);
     return b;
 }
 
-static uint32_t held_modifiers(void) {
-    pthread_mutex_lock(&g_hid_lock);
-    uint32_t m = g_modifiers;
-    pthread_mutex_unlock(&g_hid_lock);
+static uint32_t held_modifiers(ScryGlassDaemon *d) {
+    pthread_mutex_lock(&d->hid_lock);
+    uint32_t m = d->hid_modifiers;
+    pthread_mutex_unlock(&d->hid_lock);
     return m;
 }
 
@@ -438,21 +549,21 @@ static json_t *point_json(ScryGlassDaemon *d, CGPoint p) {
     return json_pack("{s:f,s:f,s:f,s:f}", "x", p.x - ox, "y", p.y - oy, "screen_x", p.x, "screen_y", p.y);
 }
 
-static void post_modifier_downs(uint32_t bits, CGEventFlags *flags) {
+static void post_modifier_downs(ScryGlassDaemon *d, uint32_t bits, CGEventFlags *flags) {
     for (uint32_t bit = 1; bit <= (1u << 4); bit <<= 1) {
         const ScryModifier *m = (bits & bit) ? modifier_for_bit(bit) : NULL;
         if (!m) continue;
         *flags |= m->flag;
-        post_key(m->key, true, *flags, NULL, 0, bit, 0);
+        post_key(d, m->key, true, *flags, NULL, 0, bit, 0);
     }
 }
 
-static void post_modifier_ups(uint32_t bits, CGEventFlags *flags) {
+static void post_modifier_ups(ScryGlassDaemon *d, uint32_t bits, CGEventFlags *flags) {
     for (uint32_t bit = 1u << 4; bit; bit >>= 1) {
         const ScryModifier *m = (bits & bit) ? modifier_for_bit(bit) : NULL;
         if (!m) continue;
         *flags &= ~m->flag;
-        post_key(m->key, false, *flags, NULL, 0, 0, bit);
+        post_key(d, m->key, false, *flags, NULL, 0, 0, bit);
     }
 }
 
@@ -464,14 +575,14 @@ static bool do_click(ScryGlassDaemon *d, CGPoint at, bool right, uint32_t mods, 
     CGEventType up = right ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
     uint32_t bit = right ? BUTTON_RIGHT : BUTTON_LEFT;
     if (!scry_glass_verify_point_owner(d, at.x, at.y, code, code_cap, msg, msg_cap)) return false;
-    post_mouse(kCGEventMouseMoved, at, kCGMouseButtonLeft, flags, 0, 0, 0);
+    post_mouse(d, kCGEventMouseMoved, at, kCGMouseButtonLeft, flags, 0, 0, 0);
     if (!hold(d, 12, code, code_cap, msg, msg_cap)) return false;
     for (int64_t i = 1; i <= count; i++) {
         if (!scry_glass_verify_point_owner(d, at.x, at.y, code, code_cap, msg, msg_cap)) return false;
-        post_mouse(down, at, button, flags, i, bit, 0);
-        note_held(d, held_buttons(), held_modifiers());
-        post_mouse(up, at, button, flags, i, 0, bit);
-        note_held(d, held_buttons(), held_modifiers());
+        post_mouse(d, down, at, button, flags, i, bit, 0);
+        note_held(d, held_buttons(d), held_modifiers(d));
+        post_mouse(d, up, at, button, flags, i, 0, bit);
+        note_held(d, held_buttons(d), held_modifiers(d));
         if (i < count && !hold(d, 40, code, code_cap, msg, msg_cap)) return false;
     }
     return true;
@@ -486,15 +597,15 @@ static bool press_key(ScryGlassDaemon *d, CGKeyCode key, const UniChar *chars, U
                       char *code, size_t code_cap, char *msg, size_t msg_cap) {
     if (!scry_glass_verify_keyboard_focus(d, code, code_cap, msg, msg_cap)) return false;
     CGEventFlags flags = 0;
-    post_modifier_downs(mods, &flags);
-    note_held(d, held_buttons(), held_modifiers());
+    post_modifier_downs(d, mods, &flags);
+    note_held(d, held_buttons(d), held_modifiers(d));
     bool ok = hold(d, 4, code, code_cap, msg, msg_cap) && scry_glass_verify_keyboard_focus(d, code, code_cap, msg, msg_cap);
     if (ok) {
-        post_key(key, true, flags, chars, count, 0, 0);
-        post_key(key, false, flags, chars, count, 0, 0);
+        post_key(d, key, true, flags, chars, count, 0, 0);
+        post_key(d, key, false, flags, chars, count, 0, 0);
     }
-    post_modifier_ups(mods, &flags);
-    note_held(d, held_buttons(), held_modifiers());
+    post_modifier_ups(d, mods, &flags);
+    note_held(d, held_buttons(d), held_modifiers(d));
     return ok;
 }
 
@@ -576,8 +687,8 @@ static bool op_type(ScryGlassDaemon *d, json_t *p, json_t *data, char *code, siz
             json_object_set_new(data, "typed_characters", json_integer((json_int_t)typed));
             return false;
         }
-        post_key(0, true, 0, chars, n, 0, 0);
-        post_key(0, false, 0, chars, n, 0, 0);
+        post_key(d, 0, true, 0, chars, n, 0, 0);
+        post_key(d, 0, false, 0, chars, n, 0, 0);
         typed++;
         i = NSMaxRange(r);
         if (!hold(d, 6, code, code_cap, msg, msg_cap)) {
@@ -645,10 +756,10 @@ static bool op_drag(ScryGlassDaemon *d, json_t *p, json_t *data, char *code, siz
     json_object_set_new(data, "from", point_json(d, from));
     json_object_set_new(data, "to", point_json(d, to));
     if (!scry_glass_verify_point_owner(d, from.x, from.y, code, code_cap, msg, msg_cap)) return false;
-    post_mouse(kCGEventMouseMoved, from, kCGMouseButtonLeft, 0, 0, 0, 0);
+    post_mouse(d, kCGEventMouseMoved, from, kCGMouseButtonLeft, 0, 0, 0, 0);
     if (!hold(d, 12, code, code_cap, msg, msg_cap)) return false;
-    post_mouse(kCGEventLeftMouseDown, from, kCGMouseButtonLeft, 0, 1, BUTTON_LEFT, 0);
-    note_held(d, held_buttons(), held_modifiers());
+    post_mouse(d, kCGEventLeftMouseDown, from, kCGMouseButtonLeft, 0, 1, BUTTON_LEFT, 0);
+    note_held(d, held_buttons(d), held_modifiers(d));
     json_int_t done = 0;
     for (json_int_t i = 1; i <= steps; i++) {
         if (!hold(d, (uint64_t)step_ms, code, code_cap, msg, msg_cap)) {
@@ -658,7 +769,7 @@ static bool op_drag(ScryGlassDaemon *d, json_t *p, json_t *data, char *code, siz
         }
         double t = (double)i / (double)steps;
         CGPoint at = CGPointMake(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
-        post_mouse(kCGEventLeftMouseDragged, at, kCGMouseButtonLeft, 0, 1, 0, 0);
+        post_mouse(d, kCGEventLeftMouseDragged, at, kCGMouseButtonLeft, 0, 1, 0, 0);
         done = i;
     }
     json_object_set_new(data, "steps_completed", json_integer(done));
@@ -667,13 +778,16 @@ static bool op_drag(ScryGlassDaemon *d, json_t *p, json_t *data, char *code, siz
             scry_glass_hid_release_held(d);
             return false;
         }
-        post_key(53, true, 0, NULL, 0, 0, 0);
-        post_key(53, false, 0, NULL, 0, 0, 0);
+        post_key(d, 53, true, 0, NULL, 0, 0, 0);
+        post_key(d, 53, false, 0, NULL, 0, 0, 0);
         json_object_set_new(data, "cancelled_with_escape", json_true());
-        usleep(16000);
+        if (!hold(d, 16, code, code_cap, msg, msg_cap)) {
+            scry_glass_hid_release_held(d);
+            return false;
+        }
     }
-    post_mouse(kCGEventLeftMouseUp, to, kCGMouseButtonLeft, 0, 1, 0, BUTTON_LEFT);
-    note_held(d, held_buttons(), held_modifiers());
+    post_mouse(d, kCGEventLeftMouseUp, to, kCGMouseButtonLeft, 0, 1, 0, BUTTON_LEFT);
+    note_held(d, held_buttons(d), held_modifiers(d));
     return true;
 }
 
@@ -690,32 +804,32 @@ static bool op_scroll(ScryGlassDaemon *d, json_t *p, json_t *data, char *code, s
     CGPoint dest = rc > 0 ? at : cursor_location();
     if (!scry_glass_verify_point_owner(d, dest.x, dest.y, code, code_cap, msg, msg_cap)) return false;
     if (rc > 0) {
-        post_mouse(kCGEventMouseMoved, at, kCGMouseButtonLeft, 0, 0, 0, 0);
+        post_mouse(d, kCGEventMouseMoved, at, kCGMouseButtonLeft, 0, 0, 0, 0);
         json_object_set_new(data, "at", point_json(d, at));
         if (!hold(d, 12, code, code_cap, msg, msg_cap)) return false;
     }
     bool momentum = json_is_true(json_object_get(p, "momentum"));
     int32_t qy = (int32_t)lround(dy / 4.0), qx = (int32_t)lround(dx / 4.0);
     int32_t ry = (int32_t)lround(dy) - 3 * qy, rx = (int32_t)lround(dx) - 3 * qx;
-    post_scroll(0, 0, 1, 0);
+    post_scroll(d, 0, 0, 1, 0);
     for (int i = 0; i < 4; i++) {
         if (!hold(d, 8, code, code_cap, msg, msg_cap)) return false;
-        post_scroll(i < 3 ? qy : ry, i < 3 ? qx : rx, 2, 0);
+        post_scroll(d, i < 3 ? qy : ry, i < 3 ? qx : rx, 2, 0);
     }
-    post_scroll(0, 0, 4, 0);
+    post_scroll(d, 0, 0, 4, 0);
     int momentum_events = 0;
     if (momentum) {
         double vy = dy / 8.0, vx = dx / 8.0;
-        post_scroll((int32_t)lround(vy), (int32_t)lround(vx), 0, 1);
+        post_scroll(d, (int32_t)lround(vy), (int32_t)lround(vx), 0, 1);
         momentum_events++;
         for (int i = 0; i < 8; i++) {
             if (!hold(d, 16, code, code_cap, msg, msg_cap)) return false;
             vy *= 0.7;
             vx *= 0.7;
-            post_scroll((int32_t)lround(vy), (int32_t)lround(vx), 0, 2);
+            post_scroll(d, (int32_t)lround(vy), (int32_t)lround(vx), 0, 2);
             momentum_events++;
         }
-        post_scroll(0, 0, 0, 3);
+        post_scroll(d, 0, 0, 0, 3);
         momentum_events++;
     }
     json_object_set_new(data, "dx", json_real(dx));
@@ -752,23 +866,23 @@ static bool op_pointer(ScryGlassDaemon *d, const char *op, json_t *p, json_t *da
     }
     if (!strcmp(op, "down")) {
         if (!scry_glass_verify_point_owner(d, at.x, at.y, code, code_cap, msg, msg_cap)) return false;
-        post_mouse(kCGEventMouseMoved, at, kCGMouseButtonLeft, flags_for(mods), 0, 0, 0);
+        post_mouse(d, kCGEventMouseMoved, at, kCGMouseButtonLeft, flags_for(mods), 0, 0, 0);
         if (!hold(d, 12, code, code_cap, msg, msg_cap)) return false;
-        post_mouse(right ? kCGEventRightMouseDown : kCGEventLeftMouseDown, at, right ? kCGMouseButtonRight : kCGMouseButtonLeft,
+        post_mouse(d, right ? kCGEventRightMouseDown : kCGEventLeftMouseDown, at, right ? kCGMouseButtonRight : kCGMouseButtonLeft,
                    flags_for(mods), 1, right ? BUTTON_RIGHT : BUTTON_LEFT, 0);
-        note_held(d, held_buttons(), held_modifiers());
+        note_held(d, held_buttons(d), held_modifiers(d));
         return true;
     }
     if (up) {
         uint32_t bit = right ? BUTTON_RIGHT : BUTTON_LEFT;
-        json_object_set_new(data, "was_held", json_boolean(held_buttons() & bit));
-        post_mouse(right ? kCGEventRightMouseUp : kCGEventLeftMouseUp, at, right ? kCGMouseButtonRight : kCGMouseButtonLeft,
+        json_object_set_new(data, "was_held", json_boolean(held_buttons(d) & bit));
+        post_mouse(d, right ? kCGEventRightMouseUp : kCGEventLeftMouseUp, at, right ? kCGMouseButtonRight : kCGMouseButtonLeft,
                    flags_for(mods), 1, 0, bit);
-        note_held(d, held_buttons(), held_modifiers());
+        note_held(d, held_buttons(d), held_modifiers(d));
         return true;
     }
     if (!scry_glass_verify_point_owner(d, at.x, at.y, code, code_cap, msg, msg_cap)) return false;
-    post_mouse(kCGEventMouseMoved, at, kCGMouseButtonLeft, flags_for(mods), 0, 0, 0);
+    post_mouse(d, kCGEventMouseMoved, at, kCGMouseButtonLeft, flags_for(mods), 0, 0, 0);
     json_int_t hold_ms = json_integer_value(json_object_get(p, "hold_ms"));
     json_t *until = json_object_get(p, "until");
     if (hold_ms <= 0 && json_is_string(until)) hold_ms = 1500;
@@ -803,7 +917,8 @@ json_t *scry_glass_hid_perform(ScryGlassDaemon *d, const char *op, json_t *param
     json_int_t settle = json_integer_value(json_object_get(params, "settle_ms"));
     if (settle <= 0) settle = 40;
     if (settle > 2000) settle = 2000;
-    usleep((useconds_t)settle * 1000u);
+    uint64_t settle_end = scry_glass_now_monotonic_ns() + (uint64_t)settle * 1000000ULL;
+    while (scry_glass_now_monotonic_ns() < settle_end && !atomic_load(&d->cancelled)) usleep(2000);
     bool routed = atomic_load(&d->synthetic_seen) > before;
     if (routed) d->evidence.hid_routing_observed = true;
     json_object_set_new(data, "routing_observed", json_boolean(routed));
