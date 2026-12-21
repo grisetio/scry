@@ -108,29 +108,6 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
-static bool resolve_expected_daemon(const ScryPeerIdentity *self, char *out_canon, size_t cap) {
-    char raw[SCRY_MAX_PATH];
-    if (self && !self->is_adhoc) {
-        char self_dir[SCRY_MAX_PATH];
-        if (scry_cli_resolve_self_dir(self_dir, sizeof(self_dir)) != 0 ||
-            snprintf(raw, sizeof(raw), "%s/scryd", self_dir) >= (int)sizeof(raw)) {
-            return false;
-        }
-        struct stat st;
-        if (stat(raw, &st) != 0 || !S_ISREG(st.st_mode) || access(raw, X_OK) != 0) {
-            return false;
-        }
-    } else if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, false, raw, sizeof(raw)) != 0) {
-        return false;
-    }
-    char canon[PATH_MAX];
-    if (!realpath(raw, canon)) {
-        return false;
-    }
-    int n = snprintf(out_canon, cap, "%s", canon);
-    return n > 0 && (size_t)n < cap;
-}
-
 static int spawn_and_connect_daemon(
     const char *state_dir,
     const char *sock_path,
@@ -140,7 +117,7 @@ static int spawn_and_connect_daemon(
     ScryPeerIdentity self;
     bool have_self = scry_peer_inspect_self(&self) == 0;
     char daemon_bin[SCRY_MAX_PATH];
-    if (!resolve_expected_daemon(have_self ? &self : NULL, daemon_bin, sizeof(daemon_bin))) {
+    if (scry_cli_resolve_daemon(have_self ? &self : NULL, false, daemon_bin, sizeof(daemon_bin)) != 0) {
         if (have_self && !self.is_adhoc) {
             snprintf(err_buf, err_size, "could not locate sibling scryd beside this Team-signed scry");
         } else {
@@ -303,7 +280,7 @@ static bool verify_daemon_peer(int fd, char *err, size_t err_size) {
         }
     }
     char canon[SCRY_MAX_PATH];
-    if (!resolve_expected_daemon(&self, canon, sizeof(canon))) {
+    if (scry_cli_resolve_daemon(&self, false, canon, sizeof(canon)) != 0) {
         snprintf(err, err_size, "cannot resolve the scryd that belongs to this scry; %s", recovery);
         return false;
     }

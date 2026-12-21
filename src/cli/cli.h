@@ -107,4 +107,10 @@ int scry_cli_find_artifact(
     char *out_path,
     size_t out_size);
 
+int scry_cli_resolve_daemon(
+    const ScryPeerIdentity *self,
+    bool check_build_dir,
+    char *out_canon,
+    size_t out_size);
+
 #endif

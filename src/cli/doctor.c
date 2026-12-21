@@ -132,6 +132,36 @@ int scry_cli_find_artifact(
     return -1;
 }
 
+int scry_cli_resolve_daemon(
+    const ScryPeerIdentity *self,
+    bool check_build_dir,
+    char *out_canon,
+    size_t out_size) {
+    if (!out_canon || out_size == 0) {
+        return -1;
+    }
+    out_canon[0] = '\0';
+    char raw[SCRY_MAX_PATH];
+    if (self && !self->is_adhoc) {
+        char self_dir[SCRY_MAX_PATH];
+        if (scry_cli_resolve_self_dir(self_dir, sizeof(self_dir)) != 0) {
+            return -1;
+        }
+        int n = snprintf(raw, sizeof(raw), "%s/scryd", self_dir);
+        if (n <= 0 || (size_t)n >= sizeof(raw) || !file_ok(raw, true)) {
+            return -1;
+        }
+    } else if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, check_build_dir, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    char canon[PATH_MAX];
+    if (!realpath(raw, canon)) {
+        return -1;
+    }
+    int w = snprintf(out_canon, out_size, "%s", canon);
+    return (w < 0 || (size_t)w >= out_size) ? -1 : 0;
+}
+
 static int find_repo_artifact(const char *rel_path, bool require_executable, char *out_path, size_t out_size) {
     char dir[SCRY_MAX_PATH];
     if (!rel_path || !*rel_path || scry_cli_resolve_self_dir(dir, sizeof(dir)) != 0) {
@@ -244,8 +274,10 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
     char path_glassd[SCRY_MAX_PATH];
     char path_vmd[SCRY_MAX_PATH];
 
+    ScryPeerIdentity self_peer;
+    bool have_self_peer = (scry_peer_inspect_self(&self_peer) == 0);
     bool has_scry = (scry_cli_resolve_self_path(path_scry, sizeof(path_scry)) == 0);
-    bool has_scryd = (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, true, path_scryd, sizeof(path_scryd)) == 0);
+    bool has_scryd = (scry_cli_resolve_daemon(have_self_peer ? &self_peer : NULL, true, path_scryd, sizeof(path_scryd)) == 0);
     bool has_probe = (scry_cli_find_artifact(SCRY_ENV_PROBE_DYLIB, "libscry_probe.dylib", false, true, path_probe, sizeof(path_probe)) == 0) ||
                      (find_repo_artifact("src/probe/build/libscry_probe.dylib", false, path_probe, sizeof(path_probe)) == 0);
     bool has_glassd = (scry_cli_find_artifact(SCRY_ENV_GLASS_BIN, "scry-glassd", true, true, path_glassd, sizeof(path_glassd)) == 0) ||
