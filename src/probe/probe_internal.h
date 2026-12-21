@@ -34,10 +34,12 @@ typedef struct {
     ScryWorldMapEntry *entries;
     size_t entry_count;
     size_t entry_cap;
+    uint16_t *ports;
+    size_t port_count;
 } ScrySandboxPolicy;
 
 typedef void (*ScryRingEmitFn)(const char *ndjson_line, size_t len, void *ctx);
-typedef void (*ScryIpcRequestFn)(int64_t req_id, const char *op, json_t *params, void *ctx);
+typedef void (*ScryIpcRequestFn)(int64_t req_id, uint64_t action_id, const char *op, json_t *params, void *ctx);
 
 void scry_utf8_copy(char *dst, size_t dst_cap, const char *src);
 
@@ -60,6 +62,7 @@ uint64_t scry_clock_timer_add(
     void *ctx
 );
 bool scry_clock_timer_cancel(uint64_t timer_id);
+bool scry_clock_timer_pop_due(uint64_t deadline, uint64_t *id, ScryProbeTimerFn *fn, void **ctx);
 bool scry_clock_timer_pop_next(
     uint64_t *timer_id_out,
     uint64_t *fire_ns_out,
@@ -142,12 +145,13 @@ json_t *scry_json_from_fidelity(const ScryFidelityLedger *ledger);
 json_t *scry_ring_findings_json_range(uint64_t start_seq, uint64_t end_seq, uint64_t action_id);
 json_t *scry_ring_events_json_range(uint64_t start_seq, uint64_t end_seq, uint64_t action_id);
 char *scry_ipc_encode_line(json_t *obj, size_t *len_out);
-char *scry_ipc_encode_response_ok(int64_t id, json_t *result_borrowed, size_t *len_out);
-char *scry_ipc_encode_response_err(int64_t id, const char *error_msg, size_t *len_out);
+char *scry_ipc_encode_reply(int64_t id, uint64_t action_id, const char *code, const char *message,
+                            json_t *data_borrowed, size_t *len_out);
 int scry_ipc_parse_request(
     const char *line,
     size_t len,
     int64_t *id_out,
+    uint64_t *action_id_out,
     char *op_out,
     size_t op_cap,
     json_t **params_out,
@@ -166,16 +170,30 @@ void scry_ipc_stop(void);
 bool scry_ipc_is_connected(void);
 int scry_ipc_send_line(const char *line, size_t len);
 int scry_ipc_send_response_line(const char *line, size_t len);
-int scry_ipc_send_ok(int64_t req_id, json_t *result_steal);
-int scry_ipc_send_error(int64_t req_id, const char *error_msg);
+int scry_ipc_send_reply(int64_t req_id, uint64_t action_id, const char *code, const char *message, json_t *data_steal);
+int scry_ipc_send_ok(int64_t req_id, uint64_t action_id, json_t *data_steal);
+int scry_ipc_send_error(int64_t req_id, uint64_t action_id, const char *error_msg);
 uint64_t scry_ipc_dropped_frames(void);
 
 void scry_sandbox_hooks_install(void);
 bool scry_sandbox_hooks_has_posix_interpose(void);
 
+#ifdef __OBJC__
+@class NSView, NSWindow;
+void scry_exchange_method(Class cls, SEL selector, SEL replacement);
+void scry_instrument_identify(NSView *view);
+void scry_instrument_first_tree(void);
+void scry_driver_note_sender(id sender, id target);
+void scry_driver_commit(void);
+NSString *scry_capture_film_frame(NSWindow *window, NSString *directory, json_t *frames, BOOL mid);
+NSArray<NSWindow *> *scry_driver_windows(void);
+BOOL scry_driver_status_window(NSWindow *window);
+#endif
+uint64_t scry_instrument_image_revision(void);
 void scry_instrument_install(uint32_t stall_threshold_ms);
 void scry_instrument_stop(void);
 void scry_instrument_set_active_action(uint64_t action_id);
+void scry_instrument_begin_action(uint64_t action_id);
 uint64_t scry_instrument_active_action(void);
 json_t *scry_instrument_collect_metrics(bool reset_deltas);
 json_t *scry_instrument_snapshot_ivars(void);
@@ -185,7 +203,7 @@ json_t *scry_capture_perform(json_t *params, char *err_out, size_t err_cap);
 
 void scry_driver_init(bool offscreen_windows);
 void scry_driver_stop(void);
-void scry_driver_handle_request(int64_t req_id, const char *op, json_t *params);
+void scry_driver_handle_request(int64_t req_id, uint64_t action_id, const char *op, json_t *params);
 void scry_driver_notify_modal_entered(void *window_ptr);
 void scry_driver_notify_modal_exited(void *window_ptr);
 double scry_driver_backing_scale(void);

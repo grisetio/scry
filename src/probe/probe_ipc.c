@@ -153,29 +153,25 @@ int scry_ipc_send_response_line(const char *line, size_t len)
     return scry_ipc_enqueue(line, len, true);
 }
 
-int scry_ipc_send_ok(int64_t req_id, json_t *result_steal)
+int scry_ipc_send_reply(int64_t req_id, uint64_t action_id, const char *code, const char *message, json_t *data_steal)
 {
     size_t len = 0;
-    char *line = scry_ipc_encode_response_ok(req_id, result_steal, &len);
-    json_decref(result_steal);
-    if (line == NULL) {
-        return -ENOMEM;
-    }
-    int rc = scry_ipc_enqueue(line, len, true);
+    char *line = scry_ipc_encode_reply(req_id, action_id, code, message, data_steal, &len);
+    json_decref(data_steal);
+    if (!line) return -ENOMEM;
+    int rc = scry_ipc_send_response_line(line, len);
     free(line);
     return rc;
 }
 
-int scry_ipc_send_error(int64_t req_id, const char *error_msg)
+int scry_ipc_send_ok(int64_t req_id, uint64_t action_id, json_t *data_steal)
 {
-    size_t len = 0;
-    char *line = scry_ipc_encode_response_err(req_id, error_msg, &len);
-    if (line == NULL) {
-        return -ENOMEM;
-    }
-    int rc = scry_ipc_enqueue(line, len, true);
-    free(line);
-    return rc;
+    return scry_ipc_send_reply(req_id, action_id, NULL, NULL, data_steal);
+}
+
+int scry_ipc_send_error(int64_t req_id, uint64_t action_id, const char *error_msg)
+{
+    return scry_ipc_send_reply(req_id, action_id, "PROBE_ERROR", error_msg, NULL);
 }
 
 bool scry_ipc_is_connected(void)
@@ -250,20 +246,21 @@ static void scry_ipc_handle_line(const char *line, size_t len, ScryIpcRequestFn 
         return;
     }
     int64_t id = 0;
+    uint64_t action_id = 0;
     char op[SCRY_IPC_OP_CAP];
     json_t *params = NULL;
     char err[SCRY_MAX_TEXT];
-    int rc = scry_ipc_parse_request(line, len, &id, op, sizeof(op), &params, err, sizeof(err));
+    int rc = scry_ipc_parse_request(line, len, &id, &action_id, op, sizeof(op), &params, err, sizeof(err));
     if (rc != 0) {
-        scry_ipc_send_error(id, err);
+        scry_ipc_send_error(id, action_id, err);
         return;
     }
     if (on_request == NULL) {
         json_decref(params);
-        scry_ipc_send_error(id, "probe has no request handler");
+        scry_ipc_send_error(id, action_id, "probe has no request handler");
         return;
     }
-    on_request(id, op, params, ctx);
+    on_request(id, action_id, op, params, ctx);
 }
 
 static bool scry_ipc_read_ready(int fd, ScryReadBuf *rb, ScryIpcRequestFn on_request, void *ctx, bool *overflow)
@@ -304,7 +301,7 @@ static bool scry_ipc_read_ready(int fd, ScryReadBuf *rb, ScryIpcRequestFn on_req
         if (rb->len > SCRY_PROBE_MAX_FRAME_BYTES) {
             char msg[96];
             snprintf(msg, sizeof(msg), "request frame exceeds %u bytes; disconnecting", (unsigned)SCRY_PROBE_MAX_FRAME_BYTES);
-            scry_ipc_send_error(0, msg);
+            scry_ipc_send_error(0, 0, msg);
             *overflow = true;
             return true;
         }
@@ -483,6 +480,7 @@ static json_t *scry_ipc_build_hello(json_t *hello_payload, const char *auth_toke
     if (json_object_get(hello, "type") == NULL) {
         ok = ok && json_object_set_new(hello, "type", json_string("hello")) == 0;
     }
+    ok = ok && json_object_set_new(hello, "protocol", json_string("scry-probe")) == 0;
     if (auth_token != NULL && auth_token[0] != '\0') {
         ok = ok && json_object_set_new(hello, "auth_token", json_string(auth_token)) == 0;
     }
