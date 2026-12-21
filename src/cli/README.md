@@ -36,7 +36,7 @@ For daemon verbs, `scry` first attempts `scry_ipc_connect_unix(sock_path, 500)`.
 
 - `doctor` and `host ...` run purely locally and never spawn `scryd`.
 - `close` and `shutdown` report that no daemon is running and exit `0` without spawning `scryd`.
-- All other daemon verbs locate `scryd` via `scry_cli_resolve_daemon` (strictly the canonical sibling `scryd` beside `_NSGetExecutablePath` for a Team-signed `scry`, ignoring `SCRY_DAEMON_BIN` and `PATH`; `SCRY_DAEMON_BIN`, sibling directory, or `PATH` for ad-hoc development builds), spawn `scryd --state-dir <state_dir> [--socket <sock>] --foreground` detached with logs redirected to `<state_dir>/scryd.log`, and poll with bounded backoff up to 3000 ms. `scry doctor` uses the same resolver so reported daemon availability matches auto-start.
+- All other daemon verbs locate `scryd` via `scry_cli_resolve_daemon` (strictly the canonical sibling `scryd` beside `_NSGetExecutablePath` for a Team-signed `scry`, ignoring `SCRY_DAEMON_BIN` and `PATH`; `SCRY_DAEMON_BIN`, sibling directory, or `PATH` for ad-hoc development builds), spawn `scryd --state-dir <state_dir> [--socket <sock>] --foreground` detached with logs redirected to `<state_dir>/scryd.log`, and poll with bounded backoff up to 3000 ms. `scry doctor` uses the same resolver (matching auto-start strictly for Team-signed builds, while ad-hoc builds also check `./build/scryd`).
 
 ## Scry.app host service
 
@@ -51,7 +51,7 @@ Local Glass runs inside the signed Scry.app, which owns the TCC grants. The CLI 
 ### Tokens and daemon verification
 
 - There is deliberately no `--auth-token` flag, because arguments are visible to every local process. Use `--auth-token-fd N` or `SCRY_GLASS_AUTH_TOKEN`. On startup `main.c` copies the env token, overwrites the value in `environ` and unsets it, so neither the auto-started `scryd` nor any other child inherits it. The token is spliced into the request JSON only on the wire, and both buffers are zeroed afterwards.
-- Before every daemon RPC (except `shutdown`, which stays available to recover from a mismatched daemon), the CLI inspects the process behind the `scryd` socket. It must share the CLI's euid and audit session, carry a valid code signature, and match the canonical `scryd` path from `scry_cli_resolve_daemon`. A Team-signed `scry` additionally requires `<bundle>.scryd` from the same team and restricts the expected path to its own sibling `scryd`. Otherwise the CLI exits `1` with `DAEMON_SIGNATURE_MISMATCH` without writing a byte.
+- Before every daemon RPC in `main.c` (except `shutdown`, which stays available to recover from a mismatched daemon; `scry doctor`'s non-sensitive `ping` reachability check also bypasses peer verification), the CLI inspects the process behind the `scryd` socket. It must share the CLI's euid and audit session, carry a valid code signature, and match the canonical `scryd` path from `scry_cli_resolve_daemon`. A Team-signed `scry` additionally requires `<bundle>.scryd` from the same team and restricts the expected path to its own sibling `scryd`. Otherwise the CLI exits `1` with `DAEMON_SIGNATURE_MISMATCH` without writing a byte.
 
 ## Bounded Causal Receipt Invariant
 
