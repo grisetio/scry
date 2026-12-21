@@ -2377,8 +2377,10 @@ def t_prelaunch(env: Env) -> None:
     check(running.error_code == "SESSION_EXISTS" and host.ops() == [], "open over a running session reached Scry.app")
     for code in ("HOST_AUTH_DENIED", "HOST_LEASE_BUSY", "HOST_SESSION_LOCKED"):
         host.open_error = (code, f"mock {code}")
-        res = env.js("stage", "glass", "--host", "local", expect=1)
+        res = env.js("stage", "glass", "--host", "local", "--non-interactive", "--auth-wait-ms", "0", expect=1)
         check(res.error_code == code, f"prelaunch error {res.error_code}, expected {code}")
+        last_open = host.ops("session.open")[-1]["params"]
+        check(last_open.get("non_interactive") is True and last_open.get("auth_wait_ms") == 0, f"stage consent flags {last_open}")
         st = env.js("status").data
         check(st["state"] == "running" and st["pid"] == pid and st.get("stage") == "layout", f"{code}: {st}")
         check("glass_host" not in st, f"{code}: failed prelaunch attached host info {st.get('glass_host')}")

@@ -16,15 +16,18 @@ VM_HEADERS := ../../include/scry/contracts.h ../../include/scry/glass.h $(VM)/vm
 UNIT_BINS := $(BUILD)/test_glass_unit $(BUILD)/test_fidelity_conformance $(BUILD)/test_vm_unit
 AUTH_BIN := $(BUILD)/test_glass_auth
 ENGINE_BIN := $(BUILD)/test_glass_engine
+GLASSD_TEST_BIN := $(BUILD)/scry-glassd-test
 
 .DEFAULT_GOAL := unit
-.PHONY: unit auth engine libs verify-pure verify-auth-links clean FORCE
+.PHONY: unit auth engine glassd-test libs verify-pure verify-auth-links clean FORCE
 
 unit: $(UNIT_BINS) verify-pure
 
 auth: $(AUTH_BIN) verify-auth-links
 
 engine: $(ENGINE_BIN)
+
+glassd-test: $(GLASSD_TEST_BIN)
 
 libs: $(GLASS_LIB) $(AUTH_LIB) $(VM_LIB)
 
@@ -59,6 +62,9 @@ $(AUTH_BIN): test_glass_auth.c $(AUTH_LIB) ../../include/scry/glass_host.h Makef
 
 $(ENGINE_BIN): test_glass_engine.c $(ENGINE_LIB) $(GLASS_LIB) $(AUTH_LIB) $(GLASS_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMPILE) test_glass_engine.c $(ENGINE_LIB) $(GLASS_LIB) $(AUTH_LIB) $(LDFLAGS) -ljansson -lbsm $(ENGINE_FRAMEWORKS) -o $@
+
+$(GLASSD_TEST_BIN): $(GLASS)/glass_main.m $(ENGINE_LIB) $(GLASS_LIB) $(AUTH_LIB) $(GLASS_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMPILE) -fobjc-arc -DSCRY_GLASS_ALLOW_STANDALONE_HOST_LEASE=1 -I$(GLASS) $(GLASS)/glass_main.m $(ENGINE_LIB) $(GLASS_LIB) $(AUTH_LIB) $(LDFLAGS) -ljansson -lbsm $(ENGINE_FRAMEWORKS) -o $@
 
 verify-auth-links: $(AUTH_BIN)
 	@if otool -L $(AUTH_BIN) | tail -n +2 | grep -E '\.framework/' | grep -vE '/(Security|CoreFoundation)\.framework/' ; then echo "$(AUTH_BIN) links a framework beyond Security and CoreFoundation" >&2; exit 1; fi

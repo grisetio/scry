@@ -38,7 +38,7 @@ if [[ $tier == all ]]; then
     build_daemons
     quiet make -C ../../src/glass verify-macho verify-core-pure
     quiet make -C ../../src/vm verify-macho
-    quiet make engine
+    quiet make engine glassd-test
     ./build/test_glass_engine "${verbose[@]}"
     printf 'mach-o: scry-glassd, libscry_glass_core.a, libscry_auth.a, libscry_glass_engine.a, scry-vmd, libscry_vm_core.a verified (minos/sdk >= 15, framework-free cores)\n'
     python3 -I -u test_daemons_ipc.py "${verbose[@]}"

@@ -244,14 +244,6 @@ static bool read_token_fd(int fd, char *out, size_t cap, char *err, size_t err_s
     return ok;
 }
 
-static bool glass_related(const ScryCliCommand *cmd, bool has_token) {
-    const char *stage = json_string_value(json_object_get(cmd->args, "stage"));
-    bool glass_stage = stage && strcmp(stage, "glass") == 0;
-    return has_token || strcmp(cmd->cmd, "reload") == 0 || strcmp(cmd->cmd, "verify") == 0 ||
-           strcmp(cmd->cmd, "do") == 0 ||
-           ((strcmp(cmd->cmd, "open") == 0 || strcmp(cmd->cmd, "stage") == 0) && glass_stage);
-}
-
 static bool takes_token(const char *cmd) {
     return strcmp(cmd, "open") == 0 || strcmp(cmd, "stage") == 0 || strcmp(cmd, "reload") == 0 ||
            strcmp(cmd, "verify") == 0 || strcmp(cmd, "do") == 0;
@@ -278,7 +270,6 @@ static bool verify_daemon_peer(int fd, char *err, size_t err_size) {
                      reason[0] ? reason : "identifier mismatch", recovery);
             return false;
         }
-        return true;
     }
     char expected_bin[SCRY_MAX_PATH], canon[SCRY_MAX_PATH];
     if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, false, expected_bin, sizeof(expected_bin)) != 0 ||
@@ -447,7 +438,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (glass_related(&cmd, has_token)) {
+    if (strcmp(cmd.cmd, "shutdown") != 0) {
         char peer_err[1024];
         if (!verify_daemon_peer(fd, peer_err, sizeof(peer_err))) {
             close(fd);

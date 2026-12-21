@@ -336,6 +336,12 @@ bool scry_host_require_trusted(const ScryHostConn *c, const ScryAppInstall *app,
         }
         return false;
     }
+    if (!c->mock_host && !(app && app->installed)) {
+        put(code, cc, "%s", SCRY_GLASS_ERR_HOST_APP_MISSING);
+        put(msg, mc, "Scry.app installation is missing (%s); refusing to use %s serving %s without a selected installation",
+            app && app->reason[0] ? app->reason : "no installation selected", c->peer.path, c->socket_path);
+        return false;
+    }
     if (!c->trusted) {
         put(code, cc, "%s", c->trust_code[0] ? c->trust_code : SCRY_GLASS_ERR_HOST_INSTALLATION_MISMATCH);
         put(msg, mc, "%s", c->trust_reason[0] ? c->trust_reason : "glass-host.sock peer is not trusted");

@@ -355,6 +355,14 @@ static void start_command(Action *a) {
         return;
     }
     json_t *options = json_deep_copy(opening ? a->args : s->options);
+    if (!opening) {
+        json_t *ni = GET(a->args, "non_interactive");
+        json_t *aw = GET(a->args, "auth_wait_ms");
+        if (ni) PUT(options, "non_interactive", json_incref(ni));
+        else json_object_del(options, "non_interactive");
+        if (aw) PUT(options, "auth_wait_ms", json_incref(aw));
+        else json_object_del(options, "auth_wait_ms");
+    }
     PUT(options, "stage", json_string(stage));
     PUT(options, "host", json_string(host));
     if (!validate_stage_backend(a, options)) {

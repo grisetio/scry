@@ -329,15 +329,24 @@ int main(int argc, char **argv) {
         if (g->mode == SCRY_GLASS_MODE_VM_GUEST) {
             if (!scry_glass_validate_guest_context(g->hv_vmm_present, g->vsock_transport)) {
                 startup_error(args.json, SCRY_GLASS_ERR_HOST_LEASE_REQUIRED,
-                              "vm-guest mode requires kern.hv_vmm_present=1; on a bare-metal host use --mode host-lease --opt-in-host-lease");
+                              "vm-guest mode requires kern.hv_vmm_present=1; on a bare-metal host local Glass is owned by Scry.app");
                 cleanup();
                 return 3;
             }
             g->include_base64 = true;
-        } else if (!g->opt_in_host_lease) {
-            startup_error(args.json, SCRY_GLASS_ERR_HOST_LEASE_REQUIRED, "host-lease mode requires --opt-in-host-lease");
+        } else {
+#ifndef SCRY_GLASS_ALLOW_STANDALONE_HOST_LEASE
+            startup_error(args.json, SCRY_GLASS_ERR_HOST_LEASE_REQUIRED,
+                          "standalone scry-glassd does not serve local host leases; launch Scry.app to own local Glass");
             cleanup();
             return 3;
+#else
+            if (!g->opt_in_host_lease) {
+                startup_error(args.json, SCRY_GLASS_ERR_HOST_LEASE_REQUIRED, "host-lease mode requires --opt-in-host-lease");
+                cleanup();
+                return 3;
+            }
+#endif
         }
         default_evidence_dir();
         signal(SIGPIPE, SIG_IGN);

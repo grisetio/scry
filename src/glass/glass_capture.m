@@ -664,7 +664,14 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
     json_t *frames = json_array();
     uint32_t dropped = (uint32_t)c.dropped, written = 0;
     bool transfer_failed = false;
+    bool cancelled = false;
     for (NSUInteger i = 0; records && times && !transfer_failed && i < n; i++) {
+        if (atomic_load(&d->cancelled)) {
+            cancelled = true;
+            scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CANCELLED,
+                                 "film encoding cancelled after %lu of %lu frames", (unsigned long)written, (unsigned long)n);
+            break;
+        }
         const ScryCapturedFrame *f = &c.frames[i];
         NSData *png = encode_png(f);
         ScryGlassFrameRecord *r = &records[written];
@@ -697,7 +704,7 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
         json_array_append_new(frames, fj);
         written++;
     }
-    if (transfer_failed) {
+    if (transfer_failed || cancelled) {
         close(film_fd);
         free(records);
         free(times);

@@ -166,7 +166,7 @@ bounded() {
 }
 
 scry_env() {
-    exec /usr/bin/env -u SCRY_GLASS_AUTH_TOKEN -u SCRY_SESSION -u SCRY_STATE_DIR -u SCRY_DOCTOR_NO_FRAMEWORKS \
+    exec /usr/bin/env -u SCRY_GLASS_AUTH_TOKEN -u SCRY_SESSION -u SCRY_STATE_DIR -u SCRY_SOCKET -u SCRY_DOCTOR_NO_FRAMEWORKS \
         -u SCRY_DISABLE_DEFAULT_APP_DISCOVERY -u SCRY_GLASS_HOST_SOCKET SCRY_APP_BUNDLE="$app" "$@"
 }
 
@@ -242,7 +242,7 @@ new_pids() {
 }
 
 refused_without_launch() {
-    local name=$1 path=$2 before=$3 expect=$4 file
+    local name=$1 path=$2 before=$3 expect=$4 mode=${5:-gap-ok} file
     file=$(R "$name")
     local code leaked
     code=$(code_of "$file")
@@ -256,6 +256,9 @@ refused_without_launch() {
         return 1
     elif [[ -n "$expect" && "$code" == "$expect" ]]; then
         step ok "$name" "refused with $code; no target launched"
+    elif [[ "$mode" == strict && -n "$expect" ]]; then
+        step fail "$name" "refused with '${code:-none}', expected exact $expect"
+        return 1
     elif fail_closed_code "$code"; then
         if [[ -n "$expect" ]]; then
             step gap "$name" "refused with $code before the $expect check could run; no target launched"
@@ -418,6 +421,7 @@ fi
 step ok preflight "ready_for_session=true; capabilities remain unverified until exercised"
 
 session=local-proof
+grant_id=
 if [[ -z "$token" ]]; then
     step info authorize "requesting a scoped grant for $fixture; approve it in Scry.app within 120 s"
     auth=$(R authorize)
@@ -429,7 +433,8 @@ if [[ -z "$token" ]]; then
         printf 'local-proof: BLOCKED (human consent was not granted)\n' >&2
         exit 2
     fi
-    step ok authorize "grant $(jraw "$auth" result.data.grant_id) kind=$(jraw "$auth" result.data.kind) expires_in_ms=$(jraw "$auth" result.data.expires_in_ms)"
+    grant_id=$(jraw "$auth" result.data.grant_id)
+    step ok authorize "grant $grant_id kind=$(jraw "$auth" result.data.kind) expires_in_ms=$(jraw "$auth" result.data.expires_in_ms)"
 fi
 [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || { step fail authorize "token has an unexpected shape"; exit 1; }
 
@@ -441,8 +446,10 @@ if [[ "$rc" -ne 0 ]]; then
     step fail open "exit $rc, code $(code_of "$(R open)"): $(jraw "$(R open)" error.message)"
     exit 1
 fi
+open_grant_id=$(jraw "$(R open)" result.data.glass_host.grant_id)
+if [[ -n "$open_grant_id" ]]; then grant_id=$open_grant_id; fi
 for p in $(new_pids "$before" "$fixture"); do spawned+=("$p"); done
-step ok open "local Glass session on $fixture (target pids: ${spawned[*]:-unknown})"
+step ok open "local Glass session on $fixture (grant=${grant_id:-unknown}, target pids: ${spawned[*]:-unknown})"
 
 see_ok() {
     receipt "$1" 60 "$scry" --json --state-dir "$s1" --session "$session" see
@@ -505,7 +512,7 @@ fi
 receipt look 60 "$scry" --json --state-dir "$s1" --session "$session" look
 f=$(R look)
 if [[ "$rc" -eq 0 ]] && is_json "$f"; then
-    png=$(jraw "$f" result.data.path)
+    png=$(jraw "$f" result.data.frame.path)
     caps=
     for c in layer_pixels composited_glass; do jhas "$f" result.fidelity.verified "$c" || caps+="$c "; done
     if [[ -n "$png" && -f "$png" && "$(head -c 8 "$png" | od -An -tx1 | tr -d ' \n')" == 89504e470d0a1a0a ]] && [[ -z "$caps" ]]; then
@@ -555,7 +562,7 @@ new_state live2
 s2=$state
 before=$(pids_of "$fixture" | tr '\n' ' ')
 receipt_token busy 90 "$scry" --json --state-dir "$s2" --session "$session" open "$fixture" --stage glass --host local --non-interactive --sandbox deny-default
-refused_without_launch busy "$fixture" "$before" HOST_LEASE_BUSY || true
+refused_without_launch busy "$fixture" "$before" HOST_LEASE_BUSY strict || true
 if see_ok busy-after; then
     step ok busy.session-intact "the first session still answers after the refused second open"
 else
@@ -568,24 +575,26 @@ cp -p "$fixture" "$other"
 new_state live3
 s3=$state
 receipt_token scope 90 "$scry" --json --state-dir "$s3" --session "$session" open "$other" --stage glass --host local --non-interactive --sandbox deny-default
-refused_without_launch scope "$other" "" HOST_AUTH_SCOPE_MISMATCH || true
+refused_without_launch scope "$other" "" HOST_AUTH_SCOPE_MISMATCH strict || true
 
-receipt revoke 30 "$scry" --json --session "$session" host revoke --all
-f=$(R revoke)
-if [[ "$rc" -eq 0 ]] && jtrue "$f" result.data.stopped_active_session; then
-    step ok revoke "revoked $(jraw "$f" result.data.revoked_count) grant(s) and stopped the active session"
+if [[ -z "$grant_id" ]]; then
+    step fail revoke "open receipt did not report glass_host.grant_id; refusing to revoke --all"
 else
-    step fail revoke "exit $rc, stopped_active_session=$(jraw "$f" result.data.stopped_active_session), code $(code_of "$f")"
+    receipt revoke 30 "$scry" --json --session "$session" host revoke "$grant_id"
+    f=$(R revoke)
+    if [[ "$rc" -eq 0 ]] && jtrue "$f" result.data.stopped_active_session; then
+        step ok revoke "revoked grant $grant_id and stopped the active session"
+    else
+        step fail revoke "exit $rc, stopped_active_session=$(jraw "$f" result.data.stopped_active_session), code $(code_of "$f")"
+    fi
 fi
 token=
 receipt revoked-see 60 "$scry" --json --state-dir "$s1" --session "$session" see
 code=$(code_of "$(R revoked-see)")
 if [[ "$rc" -ne 0 && "$code" == HOST_AUTH_REVOKED ]]; then
     step ok revoked-see "refused with HOST_AUTH_REVOKED"
-elif [[ "$rc" -ne 0 ]] && fail_closed_code "$code"; then
-    step gap revoked-see "refused with $code instead of HOST_AUTH_REVOKED"
 else
-    step fail revoked-see "exit $rc, code '${code:-none}'; a revoked session must fail closed"
+    step fail revoked-see "exit $rc, code '${code:-none}'; expected HOST_AUTH_REVOKED"
 fi
 receipt close 60 "$scry" --json --state-dir "$s1" --session "$session" close
 if [[ "$rc" -eq 0 ]]; then step ok close "session closed"; else step gap close "close exited $rc (code $(code_of "$(R close)"))"; fi

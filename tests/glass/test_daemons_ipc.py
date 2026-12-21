@@ -19,6 +19,7 @@ import traceback
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 GLASSD = ROOT / "src/glass/build/scry-glassd"
+GLASSD_TEST = HERE / "build/scry-glassd-test"
 VMD = ROOT / "src/vm/build/scry-vmd"
 VERBOSE = False
 CHECKS = 0
@@ -247,8 +248,9 @@ class MockProbe:
             self.closed.set()
 
 
-def run_glass(args, env, timeout=20):
-    out = subprocess.run([str(GLASSD)] + args, capture_output=True, text=True, env=env, timeout=timeout, stdin=subprocess.DEVNULL)
+def run_glass(args, env, timeout=20, binary=None):
+    exe = binary if binary is not None else GLASSD
+    out = subprocess.run([str(exe)] + args, capture_output=True, text=True, env=env, timeout=timeout, stdin=subprocess.DEVNULL)
     return out.returncode, out.stdout, out.stderr
 
 
@@ -265,11 +267,16 @@ def test_glass_refusals(tmp):
         check(not sock.exists(), "refused daemon must not bind a socket")
     else:
         unverified("vm-guest bare-metal refusal not exercised: kern.hv_vmm_present=%s" % hv)
-    rc, out, err = run_glass(["--mode", "host-lease", "--socket", str(sock), "--json"], base_env())
+    rc, out, err = run_glass(["--mode", "host-lease", "--opt-in-host-lease", "--socket", str(sock), "--json"], base_env())
+    check(rc == 3, "production scry-glassd must refuse standalone host-lease serving", rc, out, err)
+    e = last_json_line(err)
+    check(e and e["error"]["code"] == "HOST_LEASE_REQUIRED" and "Scry.app" in e["error"]["message"], e)
+    check(not sock.exists(), "production refusal must not bind a socket")
+    rc, out, err = run_glass(["--mode", "host-lease", "--socket", str(sock), "--json"], base_env(), binary=GLASSD_TEST)
     check(rc == 3, "host-lease without opt-in must exit 3", rc, err)
     e = last_json_line(err)
     check(e and e["error"]["code"] == "HOST_LEASE_REQUIRED" and "--opt-in-host-lease" in e["error"]["message"], e)
-    rc, out, err = run_glass(["--mode", "host-lease", "--opt-in-host-lease", "--socket", str(sock), "--lease-lock", str(tmp / "x.lock"), "--json"], base_env())
+    rc, out, err = run_glass(["--mode", "host-lease", "--opt-in-host-lease", "--socket", str(sock), "--lease-lock", str(tmp / "x.lock"), "--json"], base_env(), binary=GLASSD_TEST)
     check(rc == 2, "--lease-lock without test env must exit 2", rc, err)
     e = last_json_line(err)
     check(e and e["error"]["code"] == "INVALID_ARGUMENT" and "SCRY_GLASS_ALLOW_TEST_LOCK" in e["error"]["message"], e)
@@ -290,7 +297,7 @@ def test_glass_host_lease(tmp, stack):
     env["SCRY_GLASS_ALLOW_TEST_LOCK"] = "1"
     env["SCRY_GLASS_EVIDENCE_DIR"] = str(evidence)
     owner = "scry-ipc-test"
-    args = [GLASSD, "--mode", "host-lease", "--opt-in-host-lease", "--socket", sock, "--lease-lock", lock, "--lease-owner", owner,
+    args = [GLASSD_TEST, "--mode", "host-lease", "--opt-in-host-lease", "--socket", sock, "--lease-lock", lock, "--lease-owner", owner,
             "--lease-ttl-ms", "600000", "--probe-socket", probe_sock, "--json"]
     mock = MockProbe(probe_sock)
     stack.callback(mock.stop.set)
@@ -331,7 +338,7 @@ def test_glass_host_lease(tmp, stack):
     check(stat.S_ISREG(lst.st_mode) and stat.S_IMODE(lst.st_mode) == 0o600, "lockfile must be private regular file", oct(lst.st_mode))
     body = lock.read_text()
     check("owner=%s\n" % owner in body and "pid=%d\n" % daemon.proc.pid in body, "lockfile records owner and pid", body)
-    rc, out, err = run_glass(["--mode", "host-lease", "--opt-in-host-lease", "--socket", str(tmp / "g2.sock"), "--lease-lock", str(lock), "--json"], env)
+    rc, out, err = run_glass(["--mode", "host-lease", "--opt-in-host-lease", "--socket", str(tmp / "g2.sock"), "--lease-lock", str(lock), "--json"], env, binary=GLASSD_TEST)
     check(rc == 3, "second daemon on the same lockfile must exit 3", rc, err)
     e = last_json_line(err)
     check(e and e["error"]["code"] == "HOST_LEASE_BUSY", "contention code", err)

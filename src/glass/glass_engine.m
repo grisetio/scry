@@ -921,7 +921,15 @@ void scry_glass_engine_shutdown_standalone(ScryGlassEngine *eng) {
 void scry_glass_engine_destroy(ScryGlassEngine *eng) {
     if (!eng) return;
     ScryGlassDaemon *d = &eng->d;
-    scry_glass_engine_end_session(eng);
+    pthread_mutex_lock(&eng->mu);
+    if (eng->serving) {
+        internal_cancel(d, SCRY_GLASS_ERR_CANCELLED, "session ended by engine destroy");
+        while (eng->serving) {
+            pthread_cond_wait(&eng->cv, &eng->mu);
+        }
+    }
+    pthread_mutex_unlock(&eng->mu);
+    teardown_session(eng);
     scry_glass_engine_shutdown_standalone(eng);
     scry_glass_hid_destroy(d);
     for (int i = 0; i < 2; i++) {
