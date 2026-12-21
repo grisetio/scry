@@ -2143,11 +2143,6 @@ def grey_args(env: Env) -> tuple[str, ...]:
 BLACK_ARGS = ("--stage", "glass", "--host", "local")
 
 
-def process_env(pid: int) -> str:
-    out = subprocess.run(["/bin/ps", "eww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
-    return out.stdout
-
-
 def authorize_fd(env: Env, *extra: str) -> tuple[Result, str]:
     rfd, wfd = os.pipe()
     try:
@@ -2325,20 +2320,28 @@ def t_token_scrub(env: Env) -> None:
     host = glass_host_env(env)
     _, token = authorize_fd(env)
     check(len(token) >= 32, "authorize produced no token")
+    probe_env_file = env.root / "pre_daemon.env"
+    real_daemon = env.env["SCRY_DAEMON_BIN"]
+    probe_wrap = env.root / "scryd-env-probe.sh"
+    probe_wrap.write_text(f"#!/bin/sh\nenv > '{probe_env_file}'\nexit 1\n")
+    probe_wrap.chmod(0o755)
+    env.env["SCRY_DAEMON_BIN"] = str(probe_wrap)
     env.env["SCRY_GLASS_AUTH_TOKEN"] = token
+    env.open(*grey_args(env), expect=1)
+    check(probe_env_file.exists(), "scry did not invoke daemon binary during scrub probe")
+    denv = probe_env_file.read_text()
+    check("SCRY_STATE_DIR=" in denv, f"daemon exec env capture missing SCRY_STATE_DIR: {denv[:200]}")
+    check(token not in denv and "SCRY_GLASS_AUTH_TOKEN" not in denv, "token reached scryd's exec environment")
+    env.env["SCRY_DAEMON_BIN"] = real_daemon
     opened = env.open(*grey_args(env))
     pid = opened.data["pid"]
     opens = host.ops("session.open")
     check(len(opens) == 1 and opens[0]["params"].get("auth_token") == token, "token not forwarded to Scry.app")
     check(opens[0]["params"]["attach_mode"] == "greybox", f"open params {opens[0]['params']}")
     check(host.active().grant["kind"] == "timed", "token did not select the timed grant")
-    dpid = env.daemon_pid()
-    denv = process_env(dpid)
-    check("SCRY_STATE_DIR=" in denv, f"ps eww shows no environment for scryd: {denv[:200]}")
-    check(token not in denv and "SCRY_GLASS_AUTH_TOKEN" not in denv, "token reached scryd's environment")
     report = env.env_report(pid)["env"]
     check(report.get("SCRY_GLASS_AUTH_TOKEN") is None and report.get("SCRY_GLASS_HOST_SOCKET") is None, f"{report}")
-    check(token not in process_env(pid), "token reached the target's environment")
+    check(token not in json.dumps(report), "token reached the target's environment")
     env.js("see")
     env.js("click", "@e1")
     build_env = env.root / "build.env"
