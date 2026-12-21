@@ -24,11 +24,11 @@ An open validates the executable, the probe library and launch options. The daem
 - `SCRY_PROBE_EVIDENCE_DIR`, the evidence directory. Every `look` and `--film` capture is written there by path, so pixels never cross the NDJSON stream and survive reloads.
 - `SCRY_WORLD_MAP`, a flat map of logical addresses to bound Unix sockets or ephemeral loopback HTTP origins. With no configured endpoints the logical defaults are `/scry/world.sock` and `http://127.0.0.1:0`. `~/` and `$HOME/` Unix keys are expanded against the session home.
 - `SCRY_SANDBOX_MODE`, translated from the CLI vocabulary to the probe's: `deny-default` becomes `deny`, `observe` becomes `record`. Also `SCRY_STAGE`, `SCRY_HOST` and `DYLD_INSERT_LIBRARIES` unless injection is disabled. The probe, not the home override, enforces the effect sandbox. Launch only trusted programs and checks.
-- Each repeatable `open --env NAME=VALUE`. Names the daemon owns (`SCRY_PROBE_SOCKET`, `SCRY_PROBE_EVIDENCE_DIR`, `SCRY_WORLD_MAP`, `SCRY_SANDBOX_MODE`, `DYLD_INSERT_LIBRARIES`, `HOME`, `CFFIXED_USER_HOME`) are refused with `RESERVED_ENV` before anything is created, because overriding them would silently detach the probe, world or isolation from what the receipt claims.
+- Each repeatable `open --env NAME=VALUE`. Names the daemon owns (`SCRY_PROBE_SOCKET`, `SCRY_PROBE_EVIDENCE_DIR`, `SCRY_WORLD_MAP`, `SCRY_SANDBOX_MODE`, `DYLD_INSERT_LIBRARIES`, `HOME`, `CFFIXED_USER_HOME`, `SCRY_GLASS_AUTH_TOKEN`) are refused with `RESERVED_ENV` before anything is created, because overriding them would silently detach the probe, world or isolation from what the receipt claims.
 
 The probe library resolves in this order: `--probe-dylib PATH`, then `SCRY_PROBE_DYLIB` (the CLI forwards the caller's value, the daemon's own environment is the fallback), then `libscry_probe.dylib` beside `scryd`, in `../lib`, or in the nearest ancestor's `src/probe/build`. `none` at either of the first two levels launches without injection; that is the only way to get an uninstrumented target, and it is recorded in the session options so reload and replay keep it. Finding no library fails closed with `PROBE_DYLIB_MISSING` before spawn, because a silently uninstrumented launch would report an empty-but-clean session.
 
-`--stage glass` on host `local` launches through `scry-glassd` (`SCRY_GLASS_BIN`, else `scry-glassd` beside `scryd`) as `scry-glassd --host local -- <binary> <args...>`. Without the backend a glass open fails with `STAGE_UNAVAILABLE`; `stage glass` on a running session may still use a probe that advertises the stage, which is how replay tests simulate divergence.
+`--stage glass --host local` is owned by the signed Scry.app host service. The daemon never spawns `scry-glassd` for it. See "Local Glass through Scry.app" below. `--stage glass --host vm` still fails with `STAGE_UNAVAILABLE` until a guest backend exists.
 
 The target's output goes to `target.log`. The hello deadline defaults to 5 seconds. An invalid hello, early exit or timeout closes the probe, terminates the child if necessary (TERM, 200 ms grace, KILL), reaps it with `waitpid`, stops the world and removes the private home. Unexpected exits retain signal, exit status, log tail and a crash finding. A failed reload build leaves the original target running. A successful reload creates a fresh home. Without `--replay` it starts a new journal from the current frozen world.
 
@@ -97,6 +97,39 @@ Matrix variants require the probe to echo the requested `matrix:{axis,preset}`. 
 
 Each receipt includes the stage, host, input, capture, time source, scale, nominal refresh rate, a stamp, verified and unverified masks and names, and per-claim evidence or gaps. A capability must be both advertised and observed. A probe advertising a stage simulator cannot prove HID routing, composited glass, backdrop, system popovers, status bar behavior or 120 Hz scanout. A verdict applies only to the observed capabilities. Lost finding history prevents a clean PASS.
 
+## Local Glass through Scry.app
+
+Scry.app holds the TCC grants (Screen Recording, Accessibility, event posting) for local Glass, so Glass capture and HID input run in its process, not in `scryd`. `scryd` connects to Scry.app's `glass-host.sock` (`SCRY_GLASS_HOST_SOCKET`, else `$HOME/Library/Application Support/Scry/glass-host.sock`, with a per-user temp fallback for long homes) and speaks the NDJSON protocol in `.work/local-glass-owner/contract.md` §8. `glass_host_client.c` is shared with the CLI through `libscry_ipc.a`. `host_session.c` owns the session protocol.
+
+### Trust chain
+
+- Hop 1 (`scry` to `scryd`): `main.c` inspects every accepted client with `LOCAL_PEERTOKEN` (`scry_peer_inspect_fd`). A Glass-scoped request (an auth token, `stage == glass`, any command on a host-owned session, or `shutdown`/`close --all` while one is active) is refused with `HOST_CALLER_UNTRUSTED` unless the caller has the daemon's euid and audit session. If `scryd` is Team-signed, the caller must also be signed as `<bundle>.scry` by the same team. The CLI performs the mirror check before it sends anything (`DAEMON_SIGNATURE_MISMATCH`).
+- Hop 2 (`scryd` to Scry.app): the peer must share euid and audit session, carry a valid signature whose identifier is the selected bundle ID (and the daemon's team when the daemon is Team-signed), run the executable of the selected installation (`realpath(<app>/Contents/MacOS/ScryApp)`), report `pid` equal to the socket peer, and report `protocol_version == 1` and `app_version == 0.1.0` in `host.status`. Every trust failure is `HOST_INSTALLATION_MISMATCH` with a specific message. The daemon re-checks that the `session.open` connection is served by the same pid and start time that answered `host.status`.
+- Installation discovery order: `SCRY_APP_BUNDLE`, the enclosing `.app` when `scry`/`scryd` ship inside one, then `/Applications/Scry.app` and `~/Applications/Scry.app`. `SCRY_DISABLE_DEFAULT_APP_DISCOVERY=1` with an empty `SCRY_APP_BUNDLE` disables all defaults, which keeps tests away from a locally installed app.
+
+### Session lifecycle
+
+- Prelaunch (contract C6): `session.open` runs on a fresh connection before the existing session is touched. Any refusal (`HOST_AUTH_*`, `HOST_LEASE_BUSY`, `HOST_SESSION_LOCKED`, version or trust failures) returns with the previous session, its target and its journal intact. No target is spawned until `session.ready` names the `probe_socket` (grey-box) or an empty one (black-box, `--probe-dylib none`).
+- Postlaunch: the old session is stopped, the ready connection becomes the session's probe link (one persistent `Line` buffer, contract C8), the target is spawned with `SCRY_PROBE_SOCKET` set to the host-owned socket and `SCRY_PROBE_DISABLE_OFFSCREEN=1`, and `session.attach_target` must return `attached` for that pid followed by a hello with `host_owner: "Scry.app"`. A failure stops the new target and closes the host connection.
+- Reload reuses the live connection: `session.begin_reload` must answer `reload_ready` with a new `probe_socket` before the old target is stopped. A refusal (for example `HOST_AUTH_REQUIRED` for a `once` grant) leaves the running session untouched.
+- Termination (contract C9): a `host_terminated` frame records `reason_code` and `message` on the session. An EOF or a send failure on the host link without that frame records `HOST_DISCONNECTED`, even if the target exits at the same moment. Later commands, the crash finding and `status.glass_host.termination_code` report that code, never `TARGET_CRASH`. A target crash while the host link stays open is still `TARGET_CRASH`.
+- `probe_optional` suppresses only explicit unsupported-operation codes (`UNSUPPORTED_OPERATION`, `NOT_SUPPORTED`, `UNSUPPORTED`, `UNKNOWN_OP`). TCC, lease and `HOST_*` errors always surface.
+- Fidelity: receipts on host-owned sessions add `fidelity.sandbox`. Black-box sessions report `enforced: false` because no probe is injected. Grey-box sessions report the `sandbox_enforced` value Scry.app verified at attach, or `null` when it was not reported.
+- `film --live` forces a fresh burst from the Glass host and fails with `FILM_UNAVAILABLE` on layout sessions instead of silently replaying cached frames.
+
+### Authorization tokens
+
+A token selects a pre-approved `timed` grant; without one Scry.app asks the user for a `once` approval. The CLI reads it from `--auth-token-fd N` or `SCRY_GLASS_AUTH_TOKEN` and never accepts it as an argument. The daemon unsets `SCRY_GLASS_AUTH_TOKEN` at startup, strips `auth_token` from request arguments before journaling or option storage, never passes it to targets or build commands (it is a reserved name), splices it into the `session.open` frame only on the wire, and zeroes every buffer that held it.
+
+### Test-only bypasses
+
+`SCRY_ALLOW_MOCK_GLASS_HOST=1` (skip the hop-2 signature check, keep the same-user and installation-path checks) and `SCRY_ALLOW_DIRECT_GLASS_MOCK=1` (run a layout-style probe for `glass/local` with `--probe-dylib none`) are compiled only under `-DSCRY_TEST_BUILD=1`. `tests/cli/Makefile` builds that variant as `tests/cli/build/scry-test` and `scryd-test`. The shipped `build/scry` and `build/scryd` contain neither string, and a Tier 1 test asserts it.
+
+### Unverified gaps
+
+- The Team-signed branch of both hops (identifier and team matching) is not exercised in Tier 1 because every test binary is ad-hoc signed. Only the ad-hoc branch (same user, same audit session, path match) runs.
+- The real Scry.app side of the protocol is replaced by the Python mock host in Tier 1.
+
 ## Module Layout
 
 - `ipc_common.c`: Shared zero-dependency C11 implementation of `include/scry/ipc.h` (`libscry_ipc.a`), linked by both `scryd` and `scry`. Provides Darwin-safe `< 104`-byte Unix socket resolution/cleanup, `MSG_PEEK`-bounded NDJSON line framing (`SCRY_MAX_LINE_BYTES` = 4 MiB), Fidelity Ledger formatters, semantic locator builders, and built-in standalone `ScryOracleHooks`.
@@ -109,10 +142,12 @@ Each receipt includes the stage, host, input, capture, time source, scale, nomin
 - `core_hooks.c`: The `libscry_core.a`-backed `ScryOracleHooks` (frame, action, diff and evidence composition) registered by `main.c`.
 - `world_commands.c`: Bridges `world.*` and `clock.*` verbs into `ScryWorld` (`src/world/world.h`), mirrors clock commands to the attached probe, and propagates `truth_vs_cache` discrepancies into receipt deltas and `data.stale_diffs`.
 - `perceive.c`, `artifact.c`, `png.c`: Out-of-band frame capture metadata (`look`, `film`, `zoom`, `diff`, `matrix`, `measure`, `sweep`) and minimal RGBA/PNG file decoding so native pixels stay out of the 4 MiB NDJSON stream.
-- `dispatch.c`: `scry-ipc` v1 envelope routing, `do` batch execution, and honest Fidelity Ledger calculation (capabilities are marked `verified` only when actually observed in the running session, never merely advertised).
+- `glass_host_client.c`, `glass_host_client.h`: Scry.app discovery, `glass-host.sock` connection hardening, hop-2 peer trust evaluation, the `host.status` version check, request framing with secret splicing, and token zeroing. Archived into `libscry_ipc.a` for both binaries.
+- `host_session.c`: `session.open`, `session.attach_target`, `session.begin_reload` and `host_terminated` handling for host-owned Glass sessions, plus the sandbox fidelity report.
+- `dispatch.c`: `scry-ipc` v1 envelope routing, hop-1 caller checks for Glass-scoped requests, token extraction, `do` batch execution, and honest Fidelity Ledger calculation (capabilities are marked `verified` only when actually observed in the running session, never merely advertised).
 
 ## Wave 2 Integration Notes
 
 - **Slice 1 (`libscry_core.a`):** Linked into `scryd` (not the `scry` CLI) with Accelerate, CoreGraphics, ImageIO and CoreFoundation. `core_hooks.c` registers the hooks at startup. The daemon passes action context to `analyze_action` as synthetic events that never enter history: `scry.target` (target ref, verb, dispatch time), `scry.prompt` (end of the prompt window), `scry.effect` (the probe reported an effect, deltas or an error) and `scry.ambient` (elements that changed with no input).
 - **Slice 2 (`libscry_probe.dylib` / `libscry_probe.a`):** Connect to `SCRY_PROBE_SOCKET`, emit `{"v":1,"type":"hello",...}`, handle the 16 `op` values in `include/scry/ipc.h`, acknowledge `down` immediately without blocking on `NSEventTrackingRunLoopMode`, and write native `look` captures to files returning metadata paths.
-- **Slice 6 (`scry-glassd` / `scry-vmd`):** Connect the driver at the session launch and probe transport boundary. Require backend evidence for each physical input or capture claim before enabling its ledger bit. Until `scry-glassd` exists (or `SCRY_GLASS_BIN` names it), a new glass launch returns `STAGE_UNAVAILABLE`; the `--host local -- <binary> <args...>` invocation above is the provisional contract for that backend. A connected probe can explicitly advertise `stage_switch:true` or `stages:["layout","glass"]` for replay tests. A simulator can demonstrate `SCRY_DEFECT_STAGE_DIVERGENCE`, not physical display fidelity.
+- **Slice 6 (`scry-vmd`):** Local Glass now goes through Scry.app (see above). The VM host still needs a guest backend; until then `--host vm` returns `STAGE_UNAVAILABLE`. Require backend evidence for each physical input or capture claim before enabling its ledger bit. A connected probe can explicitly advertise `stage_switch:true` or `stages:["layout","glass"]` for replay tests. A simulator can demonstrate `SCRY_DEFECT_STAGE_DIVERGENCE`, not physical display fidelity.

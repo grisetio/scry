@@ -1,6 +1,6 @@
 # `tests/cli/`: Tier 1 end-to-end tests for `scry`, `scryd` and the world proxy
 
-These tests drive the real `build/scry` and `build/scryd` binaries against `build/mock_probe`. That mock is a C11 target that speaks `scry-probe` v1 over `SCRY_PROBE_SOCKET`. The tests use no AppKit, WindowServer, TCC prompt or network beyond loopback, so they qualify as Tier 1.
+These tests drive the real `build/scry` and `build/scryd` binaries against `build/mock_probe`. That mock is a C11 target that speaks `scry-probe` v1 over `SCRY_PROBE_SOCKET`. Tests that need a Scry.app host or the direct glass mock run `tests/cli/build/scry-test` and `scryd-test`, which are the same sources compiled with `-DSCRY_TEST_BUILD=1`. The tests use no AppKit, WindowServer, TCC prompt, LaunchServices or network beyond loopback, and never contact an installed Scry.app, so they qualify as Tier 1.
 
 ## Running
 
@@ -18,7 +18,17 @@ By default the runner prints one summary line on stdout. Each failing test gets 
 - `mock_probe.c` builds to `build/mock_probe`, the scriptable probe target.
 - `mock_inject.c` builds to `build/mock_inject.dylib`. Its constructor sets `SCRY_MOCK_INJECTED=1`, which proves that `--probe-dylib` reaches the target through `DYLD_INSERT_LIBRARIES`.
 - `run_tests.py` is the runner. It uses only the Python standard library and runs with `python3 -I`.
-- `Makefile` builds the mock and the injector, rebuilds `src/cli` when needed, and runs the suite.
+- `Makefile` builds the mock, the injector and the test-build binaries (`build/obj-test/`, `build/scry-test`, `build/scryd-test`), rebuilds `src/cli` when needed, and runs the suite.
+
+## Test builds and the mock Glass host
+
+Two bypasses exist only in the test build: `SCRY_ALLOW_MOCK_GLASS_HOST=1` skips the Scry.app code-signature check on `glass-host.sock` (same-user and installation-path checks still run), and `SCRY_ALLOW_DIRECT_GLASS_MOCK=1` lets `glass/local` with `--probe-dylib none` use the layout probe path. `Env.use_test_build()` switches a test to the test binaries. `production_binaries_ignore_mock_glass_bypasses` proves the shipped binaries contain neither gate and refuse the mock host.
+
+`MockGlassHost` in `run_tests.py` is an in-process implementation of the Scry.app side of the protocol in `.work/local-glass-owner/contract.md` §8: `host.status`, `auth.request|list|revoke`, `session.open`, `session.attach_target`, `session.begin_reload` and `host_terminated`. For grey-box sessions it binds a fresh `probe_socket`, checks that the connecting peer pid is the attached pid, rewrites the hello with `host_owner: "Scry.app"` and `sandbox_enforced`, relays probe traffic, and answers `film` itself with PNG frames written to the session evidence directory. For black-box sessions it synthesizes the hello and a small accessibility tree. Tests script it through `scenario()` (ready, TCC missing or revoked, display asleep, screen locked, version mismatch, caller untrusted, busy lease), `open_error`, `attach_error`, `reload_error` and `end_session("terminate"|"drop")`. Its log redacts `auth_token`.
+
+`Env.fake_app()` creates `Scry.app/Contents/MacOS/ScryApp` as a symlink to the Python interpreter. `proc_pidpath` of the test process is that interpreter's real path, so the installation-path check genuinely matches the mock host. Pointing `ScryApp` elsewhere produces a real `HOST_INSTALLATION_MISMATCH`.
+
+When `SCRY_PROBE_SOCKET` is unset and `SCRY_PROBE_DISABLE_OFFSCREEN=1` (a black-box host session), `mock_probe` stays alive and keeps serving its control directory instead of exiting.
 
 ## Mock probe
 
@@ -62,7 +72,7 @@ Tests send out-of-band commands by atomically renaming `DIR/in/NNNN.json` into p
 
 ## Isolation and cleanup audit
 
-Each test gets fresh temporary state: `SCRY_STATE_DIR`, the control directory and a working directory. `SCRY_*` variables inherited from the caller are removed, and `SCRY_DAEMON_BIN` points at `build/scryd`. `SCRY_DOCTOR_NO_FRAMEWORKS=1` keeps `doctor` away from CoreGraphics and ApplicationServices.
+Each test gets fresh temporary state: `SCRY_STATE_DIR`, the control directory, a working directory and a short `HOME` under `/tmp/scry-h-*`. `SCRY_*` variables inherited from the caller are removed, and `SCRY_DAEMON_BIN` points at `build/scryd`. `SCRY_APP_BUNDLE=""` with `SCRY_DISABLE_DEFAULT_APP_DISCOVERY=1` disables Scry.app discovery, and the short `HOME` keeps the default `glass-host.sock` path inside the test tree, so an installed or running Scry.app is never consulted. `SCRY_DOCTOR_NO_FRAMEWORKS=1` keeps `doctor` from querying a host unless a test sets `SCRY_GLASS_HOST_SOCKET`.
 
 After every test, pass or fail, the runner does the following:
 
@@ -113,11 +123,25 @@ Every `--json` invocation must produce exactly one v1 envelope.
 | `--json` on 10 verbs | `json_output_on_all_core_verbs` |
 | `verdict`: 12 claims, no glass overclaim, advertised AND observed | `verdict_claim_table_never_overclaims_glass` |
 | `doctor` host facts, honest skipped TCC, stage readiness, no auto-start | `doctor_reports_host_without_starting_scryd` |
+| Isolation from an installed Scry.app: discovery disabled, default socket inside the test `HOME`, `HOST_APP_MISSING` | `c19_env_isolation_ignores_installed_scry_app` |
+| `doctor` against the mock host: ready with `verified==[]`, TCC missing and revoked, display asleep, screen locked, version mismatch, caller untrusted, busy lease, host not running, app missing, wrong installation | `doctor_host_service_scenarios` |
+| `host status/start/authorize/grants/revoke`, required token sink, `--token-out-fd`, `--print-token`, no `--auth-token` flag, `--version` | `host_subcommands_status_start_authorize_grants_revoke` |
+| Token absent from the `scryd` and target environments (`ps eww`), the build command env, journal and state files, `.scry` checks and receipts; forwarded to the host | `token_scrubbed_from_daemon_target_build_journal_check_and_receipts` |
+| Prelaunch refusals (`HOST_AUTH_DENIED`, `HOST_LEASE_BUSY`, `HOST_SESSION_LOCKED`, version mismatch) keep the layout session and spawn nothing | `glass_host_prelaunch_failures_preserve_layout_session` |
+| Postlaunch `attach_target` failure terminates the new target | `glass_host_postlaunch_attach_failure_terminates_new_target` |
+| Grey-box: relay, `film --live` after a click, `once`-grant reload refused cleanly, close leaves the host running | `glass_host_greybox_session_live_film_reload_close` |
+| `--auth-token-fd`, timed-grant reload over the same connection with a fresh `probe_socket`, replay | `glass_host_timed_grant_reload_reuses_connection` |
+| Black-box: no injection, `sandbox.enforced=false`, `see`, `film --live` | `glass_host_blackbox_session_reports_unenforced_sandbox` |
+| `host_terminated` `HOST_AUTH_REVOKED` via `host revoke`, EOF classified `HOST_DISCONNECTED`, never `TARGET_CRASH` | `glass_host_termination_and_disconnect_are_not_target_crashes` |
+| Shipped binaries contain no mock gates and refuse the mock host | `production_binaries_ignore_mock_glass_bypasses` |
+| A `scryd` socket served by another program gets `DAEMON_SIGNATURE_MISMATCH` and zero bytes | `daemon_signature_mismatch_sends_nothing` |
 
 ## Unverified gaps
 
 These are known and deliberate:
 
-- `doctor` runs with `SCRY_DOCTOR_NO_FRAMEWORKS=1`. The suite checks that TCC states report as `skipped` and never as granted. It does not exercise the real `CGPreflight*` and `AXIsProcessTrusted` path, because that path loads CoreGraphics and ApplicationServices and falls outside Tier 1.
-- The `glass` stage is simulated. The mock reports whatever stage `SCRY_STAGE` requests, so the suite proves replay routing and divergence detection, not a real glass backend.
+- TCC values come from the mock host. The suite proves `doctor` reports only what the host says and never the CLI's own TCC state. It does not prove what the real Scry.app reports.
+- The Team-signed branches of both trust hops are not exercised, because every Tier 1 binary is ad-hoc signed. `HOST_CALLER_UNTRUSTED` from the daemon's hop-1 check is therefore not covered; the CLI's ad-hoc `DAEMON_SIGNATURE_MISMATCH` path and the hop-2 signature refusal in production builds are.
+- `scry host start` is covered only when the host is already running or no app is installed. Launching an installed app goes through LaunchServices (`/usr/bin/open`), which falls outside Tier 1.
+- The `glass` stage is simulated. The mock reports whatever stage `SCRY_STAGE` requests and the mock host fabricates its film frames, so the suite proves routing, protocol handling, failure classification and divergence detection, not real capture or HID input.
 - The pixel verbs (`look`, `film`, `zoom`, `diff`, `matrix`, `measure`, `sweep`) and the `hunt` and `repro` verbs are not covered here.

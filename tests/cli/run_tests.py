@@ -6,15 +6,19 @@ import json
 import os
 import platform
 import re
+import secrets
+import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -120,15 +124,50 @@ class Env:
         self.ctl_seq = 0
         self.extra_pids: set[int] = set()
         self.short_dirs: set[str] = set()
+        self.scry_bin = runner.scry
+        self.scryd_bin = runner.scryd
+        self.home = Path(tempfile.mkdtemp(prefix="scry-h-", dir="/tmp"))
+        self.mock_hosts: list[MockGlassHost] = []
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("SCRY_") and k != "DYLD_INSERT_LIBRARIES"}
+        self.env.pop("SCRY_GLASS_HOST_SOCKET", None)
+        self.env.pop("SCRY_GLASS_AUTH_TOKEN", None)
         self.env.update(
             {
+                "HOME": str(self.home),
+                "SCRY_APP_BUNDLE": "",
+                "SCRY_DISABLE_DEFAULT_APP_DISCOVERY": "1",
                 "SCRY_STATE_DIR": str(self.state),
                 "SCRY_DAEMON_BIN": str(runner.scryd),
                 "SCRY_DOCTOR_NO_FRAMEWORKS": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
+
+    def use_test_build(self) -> None:
+        self.scry_bin = self.runner.scry_test
+        self.scryd_bin = self.runner.scryd_test
+        self.env["SCRY_DAEMON_BIN"] = str(self.scryd_bin)
+
+    def use_production_build(self) -> None:
+        self.scry_bin = self.runner.scry
+        self.scryd_bin = self.runner.scryd
+        self.env["SCRY_DAEMON_BIN"] = str(self.scryd_bin)
+
+    def mock_host(self) -> "MockGlassHost":
+        host = MockGlassHost(self)
+        self.mock_hosts.append(host)
+        self.env["SCRY_GLASS_HOST_SOCKET"] = host.sock
+        return host
+
+    def fake_app(self, name: str = "Scry.app", executable: str | None = None) -> Path:
+        app = self.root / name
+        macos = app / "Contents" / "MacOS"
+        macos.mkdir(parents=True, exist_ok=True)
+        link = macos / "ScryApp"
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(executable or os.path.realpath(sys.executable))
+        return app
 
     @property
     def mock(self) -> str:
@@ -141,8 +180,9 @@ class Env:
         expect: int | None = 0,
         timeout: float = 60,
         cwd: Path | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> Result:
-        argv = [str(self.runner.scry), *args]
+        argv = [str(self.scry_bin), *args]
         start = time.monotonic()
         try:
             proc = subprocess.run(
@@ -153,6 +193,7 @@ class Env:
                 env=self.env,
                 cwd=cwd or self.work,
                 timeout=timeout,
+                pass_fds=pass_fds,
             )
             rc, out, err = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
@@ -175,7 +216,7 @@ class Env:
             check(isinstance(res.doc, dict), f"--json output is not an object for {args}")
             check(res.doc.get("v") == 1, f"--json output lacks v=1 for {args}")
             check("ok" in res.doc and "error" in res.doc and "result" in res.doc, f"--json envelope incomplete: {args}")
-        elif rc in (0, 1) and "--verbose" not in args and "--help" not in args:
+        elif rc in (0, 1) and "--verbose" not in args and "--help" not in args and "--version" not in args:
             check(bool(out.strip()), f"receipt command produced empty stdout for {args}")
             self.check_receipt(res)
         if rc == -999:
@@ -191,8 +232,9 @@ class Env:
         stdin: str | None = None,
         timeout: float = 60,
         cwd: Path | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> Result:
-        return self.scry("--json", *args, expect=expect, stdin=stdin, timeout=timeout, cwd=cwd)
+        return self.scry("--json", *args, expect=expect, stdin=stdin, timeout=timeout, cwd=cwd, pass_fds=pass_fds)
 
     def check_receipt(self, res: Result) -> None:
         lines = res.lines
@@ -208,9 +250,17 @@ class Env:
         check(lines[0].startswith("OK ") == (res.rc == 0), f"receipt status disagrees with exit code {res.rc}")
         self.runner.receipts_checked += 1
 
-    def open(self, *extra: str, args: tuple[str, ...] = (), expect: int | None = 0) -> Result:
+    def open(
+        self,
+        *extra: str,
+        args: tuple[str, ...] = (),
+        expect: int | None = 0,
+        pass_fds: tuple[int, ...] = (),
+    ) -> Result:
         dylib = () if "--probe-dylib" in extra else ("--probe-dylib", "none")
-        res = self.js("open", self.mock, *dylib, *extra, "--", "--ctl", str(self.ctl), *args, expect=expect)
+        res = self.js(
+            "open", self.mock, *dylib, *extra, "--", "--ctl", str(self.ctl), *args, expect=expect, pass_fds=pass_fds
+        )
         pid = res.data.get("pid") or 0
         if pid:
             self.extra_pids.add(pid)
@@ -293,11 +343,14 @@ class Env:
                 parts.append(f"--- {path} ---\n{tail}")
         for report in self.env_reports():
             parts.append(f"--- mock env pid={report.get('pid')} ---\n{json.dumps(report, indent=1)}")
+        for host in self.mock_hosts:
+            parts.append(f"--- mock glass host {host.sock} ---\n" + "\n".join(host.log[-80:]))
         return "\n".join(parts)
 
     def cleanup(self) -> list[str]:
         problems = []
         pid = self.daemon_pid()
+        self.env.pop("SCRY_GLASS_AUTH_TOKEN", None)
         for report in self.env_reports():
             self.extra_pids.add(int(report.get("pid") or 0))
         if pid and pid_alive(pid):
@@ -330,9 +383,540 @@ class Env:
             if os.path.exists(short):
                 problems.append(f"short socket dir left behind: {short}")
                 shutil.rmtree(short, ignore_errors=True)
+        for host in self.mock_hosts:
+            problems.extend(host.stop())
         shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.home, ignore_errors=True)
         if not str(self.state).startswith(str(self.root)):
             shutil.rmtree(self.state, ignore_errors=True)
+        return problems
+
+def png_bytes(width: int, height: int, rgba: tuple[int, int, int, int]) -> bytes:
+    raw = (b"\x00" + bytes(rgba) * width) * height
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def peer_pid(sock: socket.socket) -> int:
+    return int.from_bytes(sock.getsockopt(0, 2, 4), sys.byteorder)
+
+
+def dumps(obj: Any) -> bytes:
+    return (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+
+
+class LineConn:
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.buf = b""
+        self.eof = False
+
+    def take(self) -> bytes | None:
+        if b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            return line
+        return None
+
+    def pump(self) -> bool:
+        try:
+            data = self.sock.recv(65536)
+        except OSError:
+            data = b""
+        if not data:
+            self.eof = True
+            return False
+        self.buf += data
+        return True
+
+    def readline(self, timeout: float) -> bytes | None:
+        deadline = time.monotonic() + timeout
+        while True:
+            line = self.take()
+            if line is not None:
+                return line
+            remaining = deadline - time.monotonic()
+            if self.eof or remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.sock], [], [], min(remaining, 0.05))
+            if ready and not self.pump():
+                return None
+
+    def send(self, obj: Any) -> None:
+        self.sock.sendall(dumps(obj))
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def mock_status() -> dict:
+    return {
+        "protocol_version": 1,
+        "app_version": "0.1.0",
+        "version_compatible": True,
+        "host_owner": "Scry.app",
+        "pid": os.getpid(),
+        "bundle_id": "io.griset.scry",
+        "app_path": "",
+        "executable_path": os.path.realpath(sys.executable),
+        "recommended_cli_path": "",
+        "launch_context": "launch_services",
+        "launch_context_evidence": "mock glass host",
+        "signing": {"valid": True, "mode": "developer-id", "identifier": "io.griset.scry", "team_id": "MOCKTEAM01",
+                    "hardened_runtime": True, "anchor_apple_generic": True},
+        "caller": {"pid": 0, "path": "", "signing_valid": True, "signing_mode": "ad-hoc", "identifier": "",
+                   "team_id": "", "transport_authorized": True, "reject_reason": ""},
+        "tcc": {"probed": True, "accessibility": True, "screen_recording": True, "post_event": True,
+                "listen_event": True, "missing": []},
+        "display": {"display_id": 1, "online": True, "active": True, "asleep": False, "nominal_hz": 60,
+                    "refresh_hz": 60.0, "backing_scale": 2.0},
+        "gui_session": {"available": True, "on_console": True, "login_done": True, "uid_matches": True,
+                        "screen_locked": "unlocked", "lock_state_verified": True},
+        "lease": {"state": "released", "busy": False, "owner": "", "expires_in_ms": 0, "tap_active": False,
+                  "tap_keyboard_covered": False, "tap_demonstrated": False},
+        "grants": {"active_count": 0, "pending_count": 0},
+        "readiness": {"permissions_ready": True, "availability_ready": True, "ready_for_session": True,
+                      "blockers": [], "recovery": ""},
+        "fidelity": {"verified": [], "unverified": list(GLASS_ONLY)},
+    }
+
+
+def block_status(status: dict, code: str, dimension: str, message: str, recovery: str) -> None:
+    readiness = status["readiness"]
+    readiness["blockers"].append({"code": code, "dimension": dimension, "message": message})
+    readiness["permissions_ready" if dimension == "permissions" else "availability_ready"] = False
+    readiness["ready_for_session"] = False
+    readiness["recovery"] = recovery
+
+
+def scenario_status(name: str) -> dict:
+    st = mock_status()
+    if name == "ready":
+        return st
+    if name in ("tcc_missing", "tcc_revoked"):
+        key = "accessibility" if name == "tcc_missing" else "screen_recording"
+        st["tcc"][key] = False
+        st["tcc"]["missing"] = [key]
+        block_status(st, "TCC_PREFLIGHT_DENIED", "permissions", f"{key} is not granted to the host process",
+                     "grant the permission to Scry.app")
+    elif name == "asleep":
+        st["display"]["asleep"] = True
+        block_status(st, "HOST_DISPLAY_UNAVAILABLE", "availability", "the capture display is asleep", "wake the display")
+    elif name == "locked":
+        st["gui_session"]["screen_locked"] = "locked"
+        block_status(st, "HOST_SESSION_LOCKED", "availability", "the screen is locked", "unlock the session")
+    elif name == "version":
+        st["app_version"] = "9.9.9"
+        st["version_compatible"] = False
+    elif name == "caller":
+        st["caller"]["transport_authorized"] = False
+        st["caller"]["reject_reason"] = "ad-hoc caller is not io.griset.scry.scry"
+    elif name == "busy":
+        st["lease"].update({"state": "active", "busy": True, "owner": "other-session"})
+        block_status(st, "HOST_LEASE_BUSY", "availability", "another Glass session holds the host lease",
+                     "wait for the active session to end")
+    else:
+        raise TestFailure(f"unknown mock scenario {name}")
+    return st
+
+
+class MockHostSession:
+    def __init__(self, host: "MockGlassHost", conn: LineConn, conn_id: int, req: dict) -> None:
+        self.host = host
+        self.conn = conn
+        self.conn_id = conn_id
+        self.req = req
+        params = req.get("params") or {}
+        self.attach = params.get("attach_mode", "")
+        self.evidence = params.get("evidence_dir", "")
+        self.token = params.get("auth_token")
+        self.grant: dict = {}
+        self.listener: socket.socket | None = None
+        self.probe_dir = ""
+        self.probe_socket = ""
+        self.target: LineConn | None = None
+        self.pid = 0
+        self.kill: tuple[str, ...] | None = None
+        self.films = 0
+        self.closed = threading.Event()
+
+    def reply(self, req: dict, data: Any = None, error: tuple[str, str] | None = None) -> None:
+        self.host.reply(self.conn, req, data, error)
+
+    def probe_reply(self, req: dict, data: Any = None, error: tuple[str, str] | None = None) -> None:
+        self.conn.send({"v": 1, "type": "reply", "id": req.get("id"), "action_id": req.get("action_id"),
+                        "ok": error is None, "error": None if error is None else {"code": error[0], "message": error[1]},
+                        "data": data if error is None else None})
+
+    def new_probe(self) -> None:
+        self.probe_dir = tempfile.mkdtemp(prefix="p", dir=self.host.dir)
+        self.probe_socket = f"{self.probe_dir}/p.sock"
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(self.probe_socket)
+        self.listener.listen(4)
+
+    def drop_probe(self) -> None:
+        if self.target:
+            self.target.close()
+            self.target = None
+        if self.listener:
+            self.listener.close()
+            self.listener = None
+        if self.probe_socket and os.path.exists(self.probe_socket):
+            os.unlink(self.probe_socket)
+        if self.probe_dir and os.path.isdir(self.probe_dir):
+            os.rmdir(self.probe_dir)
+        self.probe_socket = self.probe_dir = ""
+
+    def find_grant(self) -> tuple[str, str] | None:
+        params = self.req.get("params") or {}
+        if not self.token:
+            self.grant = {"grant_id": secrets.token_hex(8), "kind": "once", "state": "ATTACHED",
+                          "session": params.get("session"), "target_binary": params.get("target_binary"),
+                          "attach_mode": self.attach, "sandbox_mode": params.get("sandbox_mode"),
+                          "requester_identifier": "", "caller_label": params.get("caller_label"),
+                          "expires_in_ms": params.get("ttl_ms"), "token": ""}
+            self.host.grants[self.grant["grant_id"]] = self.grant
+            return None
+        for grant in self.host.grants.values():
+            if grant.get("token") == self.token:
+                if grant["state"] == "REVOKED":
+                    return ("HOST_AUTH_REVOKED", "the authorization grant was revoked")
+                if (grant["target_binary"] != params.get("target_binary") or grant["attach_mode"] != self.attach or
+                        grant["sandbox_mode"] != params.get("sandbox_mode")):
+                    return ("HOST_AUTH_SCOPE_MISMATCH", "the token does not cover this target or mode")
+                self.grant = grant
+                grant["state"] = "ATTACHED"
+                return None
+        return ("HOST_AUTH_DENIED", "unknown authorization token")
+
+    def run(self) -> None:
+        host = self.host
+        try:
+            if host.open_error:
+                self.reply(self.req, error=host.open_error)
+                return
+            denied = self.find_grant()
+            if denied:
+                self.reply(self.req, error=denied)
+                return
+            if self.attach == "greybox":
+                self.new_probe()
+            status = host.status
+            self.reply(self.req, {"status": "ready", "glass_pid": os.getpid(), "grant_id": self.grant["grant_id"],
+                                  "grant_kind": self.grant["kind"], "probe_socket": self.probe_socket,
+                                  "lease": {"state": "active", "busy": True, "owner": self.grant.get("session")},
+                                  "tcc": status["tcc"], "display": status["display"]})
+            with host.lock:
+                host.sessions.append(self)
+            self.loop()
+        except (OSError, ValueError) as exc:
+            host.note(f"session {self.conn_id} error {exc!r}")
+        finally:
+            self.conn.close()
+            self.drop_probe()
+            if self.grant:
+                self.grant["state"] = "APPROVED" if self.grant["kind"] == "timed" and self.grant["state"] != "REVOKED" else (
+                    "REVOKED" if self.grant["state"] == "REVOKED" else "CLOSED")
+            with host.lock:
+                if self in host.sessions:
+                    host.sessions.remove(self)
+            self.closed.set()
+
+    def next_request(self, timeout: float) -> dict | None:
+        line = self.conn.readline(timeout)
+        if line is None:
+            return None
+        req = json.loads(line)
+        self.host.record(self.conn_id, req)
+        return req
+
+    def attach_target(self, req: dict) -> bool:
+        host = self.host
+        pid = int((req.get("params") or {}).get("pid") or 0)
+        if host.attach_error:
+            self.reply(req, error=host.attach_error)
+            return False
+        greybox = self.attach == "greybox"
+        if greybox:
+            ready, _, _ = select.select([self.listener], [], [], 5)
+            if not ready:
+                self.reply(req, error=("HOST_ATTACH_TIMEOUT", "target never connected to the probe socket"))
+                return False
+            sock, _ = self.listener.accept()
+            self.target = LineConn(sock)
+            if peer_pid(sock) != pid:
+                self.reply(req, error=("HOST_TARGET_FORBIDDEN", "probe peer pid does not match the attached pid"))
+                return False
+            line = self.target.readline(5)
+            if line is None:
+                self.reply(req, error=("HOST_ATTACH_TIMEOUT", "no probe hello"))
+                return False
+            hello = json.loads(line)
+        else:
+            hello = {"v": 1, "type": "hello", "protocol": "scry-probe", "pid": pid, "bundle_id": "dev.scry.blackbox",
+                     "backing_scale": 2.0, "nominal_hz": 60, "capabilities": 3}
+        hello.update({"stage": "glass", "host": "local", "host_owner": "Scry.app", "sandbox_enforced": greybox,
+                      "glass_pid": os.getpid()})
+        self.pid = pid
+        attached = {"v": 1, "id": req.get("id"), "ok": True, "error": None,
+                    "data": {"status": "attached", "pid": pid, "attach_mode": self.attach, "sandbox_enforced": greybox}}
+        self.conn.sock.sendall(dumps(attached) + dumps(hello))
+        return True
+
+    def film(self, req: dict) -> dict:
+        self.films += 1
+        params = req.get("params") or {}
+        now = time.monotonic_ns()
+        frames = []
+        for i, color in enumerate(((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))):
+            path = f"{self.evidence}/mockhost-film{self.films}-{i}.png"
+            Path(path).write_bytes(png_bytes(16, 16, color))
+            frames.append({"path": path, "format": "png", "width": 16, "height": 16, "stride_bytes": 64,
+                           "backing_scale": 2.0, "image_rev": i + 1, "capture_ns": now + i * 16_000_000,
+                           "display_time_ns": now + i * 16_000_000})
+        manifest = f"{self.evidence}/mockhost-film{self.films}.json"
+        Path(manifest).write_text(json.dumps({"frames": frames}))
+        return {"frames": frames, "manifest_path": manifest, "continuous": True,
+                "duration_ms": params.get("duration_ms", 1000), "dropped_frames": 0, "span_ms": 32}
+
+    def blackbox(self, req: dict) -> None:
+        op = req.get("op")
+        if op == "see":
+            self.probe_reply(req, {"generation": 1, "image_rev": 1, "backing_scale": 2.0, "elements": [
+                {"ref": "@e1", "role": "AXButton", "title": "Stop", "identifier": "stop",
+                 "frame": {"x": 10, "y": 20, "w": 80, "h": 24}, "visible": True, "enabled": True}]})
+        elif op == "look":
+            self.probe_reply(req, error=("UNSUPPORTED_OPERATION", "mock black-box host captures no stills"))
+        else:
+            self.probe_reply(req, {"effect": False})
+
+    def client_line(self, line: bytes) -> bool:
+        req = json.loads(line)
+        self.host.record(self.conn_id, req)
+        op = req.get("op")
+        if op == "film":
+            self.probe_reply(req, self.film(req))
+        elif op == "session.begin_reload":
+            if self.host.reload_error:
+                self.reply(req, error=self.host.reload_error)
+                return True
+            if self.grant.get("kind") != "timed":
+                self.reply(req, error=("HOST_AUTH_REQUIRED", "a once grant cannot be reused for reload; approve again"))
+                return True
+            self.drop_probe()
+            if self.attach == "greybox":
+                self.new_probe()
+            self.reply(req, {"status": "reload_ready", "probe_socket": self.probe_socket})
+            follow = self.next_request(10)
+            if not follow or follow.get("op") != "session.attach_target":
+                return False
+            return self.attach_target(follow)
+        elif op == "session.attach_target":
+            return self.attach_target(req)
+        elif self.attach != "greybox":
+            self.blackbox(req)
+        elif self.target is None:
+            self.probe_reply(req, error=("TARGET_EXITED", "the attached target probe disconnected"))
+        else:
+            self.target.sock.sendall(line + b"\n")
+        return True
+
+    def loop(self) -> None:
+        req = self.next_request(15)
+        if not req or req.get("op") != "session.attach_target":
+            return
+        if not self.attach_target(req):
+            return
+        while not self.host.stopping:
+            if self.kill:
+                if self.kill[0] == "terminate":
+                    self.conn.send({"v": 1, "type": "host_terminated", "reason_code": self.kill[1],
+                                    "message": self.kill[2]})
+                return
+            while True:
+                line = self.conn.take()
+                if line is None:
+                    break
+                if not self.client_line(line):
+                    return
+            while self.target:
+                line = self.target.take()
+                if line is None:
+                    break
+                self.conn.sock.sendall(line + b"\n")
+            watch = [self.conn.sock] + ([self.target.sock] if self.target else [])
+            ready, _, _ = select.select(watch, [], [], 0.05)
+            if self.conn.sock in ready and not self.conn.pump():
+                return
+            if self.target and self.target.sock in ready and not self.target.pump():
+                self.target.close()
+                self.target = None
+
+
+class MockGlassHost:
+    def __init__(self, env: "Env") -> None:
+        self.env = env
+        self.dir = tempfile.mkdtemp(prefix="scry-mh-", dir="/tmp")
+        self.sock = f"{self.dir}/h.sock"
+        self.status = mock_status()
+        self.open_error: tuple[str, str] | None = None
+        self.attach_error: tuple[str, str] | None = None
+        self.reload_error: tuple[str, str] | None = None
+        self.requests: list[dict] = []
+        self.grants: dict[str, dict] = {}
+        self.sessions: list[MockHostSession] = []
+        self.log: list[str] = []
+        self.lock = threading.Lock()
+        self.stopping = False
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.sock)
+        self.server.listen(16)
+        self.threads = [threading.Thread(target=self.accept_loop, daemon=True)]
+        self.threads[0].start()
+
+    def scenario(self, name: str) -> None:
+        self.status = scenario_status(name)
+
+    def note(self, text: str) -> None:
+        with self.lock:
+            self.log.append(text)
+
+    def record(self, conn_id: int, req: dict) -> None:
+        params = req.get("params") or {}
+        with self.lock:
+            self.requests.append({"conn": conn_id, "op": req.get("op"), "params": params})
+        shown = {k: ("<redacted>" if k == "auth_token" else v) for k, v in params.items()}
+        self.note(f"conn {conn_id} {req.get('op')} {json.dumps(shown)}")
+
+    def ops(self, name: str | None = None) -> list[dict]:
+        with self.lock:
+            return [r for r in self.requests if name is None or r["op"] == name]
+
+    def reply(self, conn: LineConn, req: dict, data: Any = None, error: tuple[str, str] | None = None) -> None:
+        conn.send({"v": 1, "id": req.get("id"), "ok": error is None,
+                   "error": None if error is None else {"code": error[0], "message": error[1]},
+                   "data": data if error is None else None})
+
+    def accept_loop(self) -> None:
+        conn_id = 0
+        while not self.stopping:
+            try:
+                ready, _, _ = select.select([self.server], [], [], 0.05)
+                if not ready or self.stopping:
+                    continue
+                sock, _ = self.server.accept()
+            except (OSError, ValueError):
+                break
+            conn_id += 1
+            worker = threading.Thread(target=self.serve, args=(LineConn(sock), conn_id), daemon=True)
+            self.threads.append(worker)
+            worker.start()
+
+    def grant_view(self, grant: dict) -> dict:
+        return {k: v for k, v in grant.items() if k != "token"}
+
+    def serve(self, conn: LineConn, conn_id: int) -> None:
+        handed_off = False
+        try:
+            while not self.stopping:
+                line = conn.readline(0.2)
+                if line is None:
+                    if conn.eof:
+                        return
+                    continue
+                req = json.loads(line)
+                self.record(conn_id, req)
+                op = req.get("op")
+                params = req.get("params") or {}
+                if op == "host.status":
+                    status = json.loads(json.dumps(self.status))
+                    status["pid"] = os.getpid()
+                    status["caller"]["pid"] = peer_pid(conn.sock)
+                    self.reply(conn, req, status)
+                elif op == "auth.request":
+                    grant = {"grant_id": secrets.token_hex(8), "token": secrets.token_hex(32),
+                             "kind": params.get("kind", "timed"), "state": "APPROVED", "session": params.get("session"),
+                             "target_binary": params.get("target_binary"), "attach_mode": params.get("attach_mode"),
+                             "sandbox_mode": params.get("sandbox_mode"), "requester_identifier": "",
+                             "caller_label": params.get("caller_label"), "expires_in_ms": params.get("ttl_ms")}
+                    self.grants[grant["grant_id"]] = grant
+                    data = self.grant_view(grant)
+                    data["auth_token"] = grant["token"]
+                    self.reply(conn, req, data)
+                elif op == "auth.list":
+                    active = self.sessions[0] if self.sessions else None
+                    self.reply(conn, req, {"grants": [self.grant_view(g) for g in self.grants.values()],
+                                           "active_session": {"active": bool(active),
+                                                              "grant_id": active.grant.get("grant_id") if active else "",
+                                                              "target_pid": active.pid if active else 0}})
+                elif op == "auth.revoke":
+                    chosen = [g for g in self.grants.values() if params.get("all") or g["grant_id"] == params.get("grant_id")]
+                    if not chosen:
+                        self.reply(conn, req, error=("INVALID_ARGUMENT", "unknown grant"))
+                        continue
+                    stopped = False
+                    for grant in chosen:
+                        grant["state"] = "REVOKED"
+                        for session in list(self.sessions):
+                            if session.grant is grant:
+                                session.kill = ("terminate", "HOST_AUTH_REVOKED", "the grant was revoked in Scry.app")
+                                stopped = True
+                    self.reply(conn, req, {"revoked_count": len(chosen), "stopped_active_session": stopped})
+                elif op == "session.open":
+                    handed_off = True
+                    MockHostSession(self, conn, conn_id, req).run()
+                    return
+                else:
+                    self.reply(conn, req, error=("UNSUPPORTED_OPERATION", str(op)))
+        except (OSError, ValueError) as exc:
+            self.note(f"conn {conn_id} error {exc!r}")
+        finally:
+            if not handed_off:
+                conn.close()
+
+    def active(self, timeout: float = 5) -> MockHostSession:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.sessions:
+                    return self.sessions[-1]
+            time.sleep(0.01)
+        raise TestFailure("mock glass host has no active session")
+
+    def end_session(self, mode: str, code: str = "", message: str = "") -> None:
+        session = self.active()
+        session.kill = (mode, code, message)
+        check(session.closed.wait(5), "mock glass host session did not close")
+
+    def wait_idle(self, timeout: float = 5) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if not self.sessions:
+                    return
+            time.sleep(0.01)
+        raise TestFailure("mock glass host session stayed open")
+
+    def stop(self) -> list[str]:
+        problems = []
+        self.stopping = True
+        try:
+            self.server.close()
+        except OSError:
+            pass
+        for session in list(self.sessions):
+            if not session.closed.wait(2):
+                problems.append(f"mock glass host session {session.conn_id} never closed")
+        for thread in self.threads:
+            thread.join(2)
+        shutil.rmtree(self.dir, ignore_errors=True)
         return problems
 
 
@@ -973,6 +1557,7 @@ def run_flow(env: Env) -> None:
 
 @test("keep_promote_verify_and_stage_divergence")
 def t_keep_verify(env: Env) -> None:
+    env.use_test_build()
     env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
     env.open(args=("--diverge-glass",))
     run_flow(env)
@@ -1022,6 +1607,7 @@ def t_keep_verify(env: Env) -> None:
 
 @test("verify_cross_stage_match_passes_and_tampered_check_fails")
 def t_verify_controls(env: Env) -> None:
+    env.use_test_build()
     env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
     env.open()
     env.js("see")
@@ -1511,14 +2097,18 @@ def t_glass_fail_closed(env: Env) -> None:
     vm = env.open("--stage", "glass", "--host", "vm", expect=1)
     check(vm.error_code == "STAGE_UNAVAILABLE", f"vm glass error {vm.error_code}")
     check(env.env_reports() == [], f"vm glass bypassed isolation and spawned target: {env.env_reports()}")
-    env.env["SCRY_GLASS_BIN"] = str(env.root / "missing-glassd")
-    env.js("shutdown", expect=None)
-    local = env.open("--stage", "glass", "--host", "local", expect=1)
-    check(local.error_code == "STAGE_UNAVAILABLE", f"local glass error {local.error_code}")
-    check(env.env_reports() == [], f"black-box local glass spawned target without glassd: {env.env_reports()}")
-    del env.env["SCRY_GLASS_BIN"]
     env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
     env.js("shutdown", expect=None)
+    local = env.open("--stage", "glass", "--host", "local", expect=1)
+    check(local.error_code == "HOST_APP_MISSING", f"local glass without Scry.app: {local.error_code}")
+    check(env.env_reports() == [], f"local glass spawned a target without Scry.app: {env.env_reports()}")
+    grey = env.open("--stage", "glass", "--host", "local", "--probe-dylib", str(env.runner.inject), expect=1)
+    check(grey.error_code == "HOST_APP_MISSING", f"grey-box local glass without Scry.app: {grey.error_code}")
+    check(env.env_reports() == [], f"grey-box local glass spawned a target: {env.env_reports()}")
+    layout_film = env.js("film", "--live", expect=1)
+    check(layout_film.error_code in ("FILM_UNAVAILABLE", "NO_SESSION", "SESSION_NOT_RUNNING"), f"{layout_film.doc}")
+    env.js("shutdown", expect=None)
+    env.use_test_build()
     opened = env.open("--stage", "glass", "--host", "local")
     fid = opened.result["fidelity"]
     check(fid["stage"] == "glass" and fid["input"] == "hid", f"glass fidelity {fid}")
@@ -1535,14 +2125,516 @@ def t_glass_fail_closed(env: Env) -> None:
         check(cap not in ffid["verified"], f"{cap} remained verified under virtual time")
 
 
+def glass_host_env(env: Env, scenario: str = "ready", app: bool = True) -> MockGlassHost:
+    env.use_test_build()
+    env.env["SCRY_ALLOW_MOCK_GLASS_HOST"] = "1"
+    if app:
+        env.env["SCRY_APP_BUNDLE"] = str(env.fake_app())
+    host = env.mock_host()
+    if scenario != "ready":
+        host.scenario(scenario)
+    return host
+
+
+def grey_args(env: Env) -> tuple[str, ...]:
+    return ("--stage", "glass", "--host", "local", "--probe-dylib", str(env.runner.inject))
+
+
+BLACK_ARGS = ("--stage", "glass", "--host", "local")
+
+
+def process_env(pid: int) -> str:
+    out = subprocess.run(["/bin/ps", "eww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    return out.stdout
+
+
+def authorize_fd(env: Env, *extra: str) -> tuple[Result, str]:
+    rfd, wfd = os.pipe()
+    try:
+        res = env.js("host", "authorize", "--target", env.mock, *extra, "--token-out-fd", str(wfd), pass_fds=(wfd,))
+    finally:
+        os.close(wfd)
+    chunks = []
+    while True:
+        chunk = os.read(rfd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(rfd)
+    return res, b"".join(chunks).decode().strip()
+
+
+def tree_bytes(root: Path) -> list[tuple[Path, bytes]]:
+    out = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            try:
+                out.append((path, path.read_bytes()))
+            except OSError:
+                pass
+    return out
+
+
+def stage_of(res: Result, key: str = "glass/host") -> dict:
+    return res.data["stages"][key]
+
+
+@test("c19_env_isolation_ignores_installed_scry_app")
+def t_c19(env: Env) -> None:
+    check(env.env["SCRY_APP_BUNDLE"] == "" and env.env["SCRY_DISABLE_DEFAULT_APP_DISCOVERY"] == "1", "isolation env")
+    check("SCRY_GLASS_HOST_SOCKET" not in env.env and "SCRY_GLASS_AUTH_TOKEN" not in env.env, "host env leaked in")
+    check(env.env["HOME"] == str(env.home) and str(env.home).startswith("/tmp/scry-h-"), "HOME not isolated")
+    del env.env["SCRY_DOCTOR_NO_FRAMEWORKS"]
+    res = env.js("doctor")
+    svc = res.data["host_service"]
+    check(svc["queried"] is True and svc["installed"] is False and svc["app_source"] == "none", f"discovery {svc}")
+    check(svc["socket_path"].startswith(str(env.home) + "/Library/Application Support/Scry/"),
+          f"default glass-host.sock escaped the isolated HOME: {svc['socket_path']}")
+    check(svc["reachable"] is False and svc["blocker"]["code"] == "HOST_APP_MISSING", f"blocker {svc['blocker']}")
+    check(res.data["tcc"]["mode"] == "app-missing", f"tcc mode {res.data['tcc']}")
+    for key in ("screen_capture", "post_event", "listen_event", "accessibility"):
+        check(res.data["tcc"][key] == "unverified", f"tcc {key} claimed {res.data['tcc'][key]} without Scry.app")
+    for key in ("glass/host", "glass/local"):
+        check(stage_of(res, key)["status"] == "unavailable" and stage_of(res, key)["code"] == "HOST_APP_MISSING",
+              f"{key} {stage_of(res, key)}")
+    check(res.result["fidelity"]["verified"] == [], "doctor verified capabilities")
+    status = env.js("host", "status", expect=1)
+    check(status.error_code == "HOST_APP_MISSING", f"host status {status.error_code}")
+    start = env.js("host", "start", expect=1)
+    check(start.error_code == "HOST_APP_MISSING" and start.data.get("launched") is False, f"host start {start.doc}")
+    check(env.daemon_pid() == 0, "local host verbs started scryd")
+
+
+@test("doctor_host_service_scenarios")
+def t_doctor_host(env: Env) -> None:
+    host = glass_host_env(env)
+    ready = env.js("doctor")
+    svc = ready.data["host_service"]
+    check(svc["ready"] is True and svc["blocker"] is None and svc["recovery"] == "", f"ready host {svc}")
+    check(svc["mock_host"] is True and svc["installation_checked"] and svc["installation_match"], f"trust {svc}")
+    check(svc["version_compatible"] is True and svc["transport_authorized"] is True, f"version/caller {svc}")
+    tcc = ready.data["tcc"]
+    check(tcc["mode"] == "host-service" and tcc["owner"] == "Scry.app", f"tcc mode {tcc}")
+    for key in ("screen_capture", "post_event", "listen_event", "accessibility"):
+        check(tcc[key] == "granted", f"tcc {key} {tcc[key]}")
+    for key in ("glass/host", "glass/local"):
+        check(stage_of(ready, key)["status"] == "ready" and stage_of(ready, key)["code"] == "", f"{stage_of(ready, key)}")
+    check(ready.result["fidelity"]["verified"] == [], "doctor verified capabilities without a session")
+    check([r["params"].get("client_role") for r in host.ops("host.status")] == ["cli"], f"{host.ops()}")
+    text = env.scry("doctor")
+    check(any(line.startswith("host_service: reachable") for line in text.lines), f"doctor text {text.lines}")
+    check(any(line.startswith("stage glass/host:") and "ready" in line for line in text.lines), "doctor stage line")
+    cases = [
+        ("tcc_missing", "TCC_PREFLIGHT_DENIED", ("accessibility", "denied")),
+        ("tcc_revoked", "TCC_PREFLIGHT_DENIED", ("screen_capture", "denied")),
+        ("asleep", "HOST_DISPLAY_UNAVAILABLE", None),
+        ("locked", "HOST_SESSION_LOCKED", None),
+        ("version", "HOST_VERSION_MISMATCH", ("accessibility", "unverified")),
+        ("caller", "HOST_CALLER_UNTRUSTED", None),
+        ("busy", "HOST_LEASE_BUSY", None),
+    ]
+    for name, code, tcc_check in cases:
+        host.scenario(name)
+        res = env.js("doctor")
+        svc = res.data["host_service"]
+        check(svc["ready"] is False and (svc["blocker"] or {}).get("code") == code, f"{name}: blocker {svc['blocker']}")
+        if name == "version":
+            check(res.data["tcc"]["mode"] == "host-untrusted", "version mismatch must not trust host TCC")
+        check(svc["recovery"] != "", f"{name}: no recovery text")
+        for key in ("glass/host", "glass/local"):
+            stage = stage_of(res, key)
+            check(stage["status"] == "unavailable" and stage["code"] == code and stage["recovery"], f"{name} {stage}")
+        if tcc_check:
+            check(res.data["tcc"][tcc_check[0]] == tcc_check[1], f"{name}: tcc {res.data['tcc']}")
+        check(res.result["fidelity"]["verified"] == [], f"{name}: doctor verified capabilities")
+        text = env.scry("doctor")
+        check(any(code in line for line in text.lines), f"{name}: doctor text lacks {code}")
+    host.scenario("ready")
+    env.env["SCRY_GLASS_HOST_SOCKET"] = str(env.home / "nothing.sock")
+    stopped = env.js("doctor")
+    check(stopped.data["host_service"]["blocker"]["code"] == "HOST_NOT_RUNNING", f"{stopped.data['host_service']}")
+    check(stopped.data["tcc"]["mode"] == "host-not-running", f"tcc {stopped.data['tcc']}")
+    check(stage_of(stopped)["code"] == "HOST_NOT_RUNNING" and "scry host start" in stage_of(stopped)["recovery"], "rec")
+    env.env["SCRY_APP_BUNDLE"] = ""
+    missing = env.js("doctor")
+    check(missing.data["host_service"]["blocker"]["code"] == "HOST_APP_MISSING", f"{missing.data['host_service']}")
+    check(missing.data["tcc"]["mode"] == "app-missing", f"tcc {missing.data['tcc']}")
+    env.env["SCRY_GLASS_HOST_SOCKET"] = host.sock
+    unselected = env.js("doctor")
+    check(unselected.data["host_service"]["blocker"]["code"] == "HOST_APP_MISSING", "unselected install was trusted")
+    env.env["SCRY_APP_BUNDLE"] = str(env.fake_app("Other.app", "/bin/sh"))
+    other = env.js("doctor")
+    osvc = other.data["host_service"]
+    check(osvc["blocker"]["code"] == "HOST_INSTALLATION_MISMATCH" and osvc["installation_match"] is False, f"{osvc}")
+    check(osvc["peer_trusted"] is False and "selected installation" in osvc["trust_reason"], f"{osvc['trust_reason']}")
+    check(env.daemon_pid() == 0, "doctor started scryd")
+
+
+@test("host_subcommands_status_start_authorize_grants_revoke")
+def t_host_verbs(env: Env) -> None:
+    host = glass_host_env(env)
+    status = env.js("host", "status")
+    check(status.data["ready"] is True and status.data["peer"]["pid"] == os.getpid(), f"host status {status.data}")
+    check(status.result["fidelity"]["verified"] == [], "host status verified capabilities")
+    env.scry("host", "status")
+    started = env.js("host", "start")
+    check(started.data["running"] is True and started.data["launched"] is False, f"host start {started.data}")
+    bare = env.scry("host", "authorize", "--target", env.mock, expect=2)
+    check("--print-token" in bare.stderr and "--token-out-fd" in bare.stderr, f"authorize usage {bare.stderr}")
+    check(host.ops("auth.request") == [], "authorize without a token sink reached Scry.app")
+    check(env.scry("host", "authorize", expect=2).rc == 2, "authorize without --target")
+    printed = env.js("host", "authorize", "--target", env.mock, "--print-token")
+    token = printed.data.get("auth_token", "")
+    grants = {g["grant_id"]: g for g in host.grants.values()}
+    check(token and grants[printed.data["grant_id"]]["token"] == token, f"--print-token {printed.data}")
+    req = host.ops("auth.request")[-1]["params"]
+    check(req["kind"] == "timed" and req["target_binary"] == os.path.realpath(env.mock), f"auth.request {req}")
+    check(req["attach_mode"] == "greybox" and req["sandbox_mode"] == "deny-default", f"auth.request {req}")
+    piped, piped_token = authorize_fd(env, "--attach", "blackbox")
+    check(piped_token and piped_token != token, "token was not written to --token-out-fd")
+    check("auth_token" not in piped.data and piped_token not in piped.stdout + piped.stderr, "fd token leaked")
+    check(host.ops("auth.request")[-1]["params"]["sandbox_mode"] == "none", "blackbox grant sandbox")
+    text, text_token = authorize_fd(env)
+    check(text_token not in env.transcript.entries[-1], "authorize receipt leaked the fd token")
+    listed = env.js("host", "grants")
+    rows = listed.data["grants"]
+    check(len(rows) == 3 and all("token" not in g and "auth_token" not in g for g in rows), f"grants {rows}")
+    check(piped_token not in listed.stdout and text_token not in listed.stdout, "grants leaked tokens")
+    env.scry("host", "grants")
+    check(env.scry("host", "revoke", expect=2).rc == 2, "revoke without id")
+    check(env.scry("host", "revoke", "x", "--all", expect=2).rc == 2, "revoke with id and --all")
+    one = env.js("host", "revoke", piped.data["grant_id"])
+    check(one.data["revoked_count"] == 1 and host.grants[piped.data["grant_id"]]["state"] == "REVOKED", f"{one.data}")
+    unknown = env.js("host", "revoke", "nope", expect=1)
+    check(unknown.error_code == "INVALID_ARGUMENT", f"unknown grant {unknown.error_code}")
+    everything = env.js("host", "revoke", "--all")
+    check(everything.data["revoked_count"] == 3, f"revoke --all {everything.data}")
+    check(env.daemon_pid() == 0, "host verbs started scryd")
+    flag = env.scry("open", env.mock, "--auth-token", "abc", expect=2)
+    check("--auth-token-fd" in flag.stderr, f"--auth-token flag {flag.stderr}")
+    env.env["SCRY_GLASS_AUTH_TOKEN"] = "bad token"
+    check(env.js("open", env.mock, expect=2).error_code == "CLI_USAGE", "invalid env token accepted")
+    check(env.daemon_pid() == 0, "invalid token still reached scryd")
+    del env.env["SCRY_GLASS_AUTH_TOKEN"]
+    version = env.scry("--version")
+    check(version.stdout.strip() == "scry 0.1.0", f"--version {version.stdout}")
+
+
+@test("token_scrubbed_from_daemon_target_build_journal_check_and_receipts")
+def t_token_scrub(env: Env) -> None:
+    host = glass_host_env(env)
+    _, token = authorize_fd(env)
+    check(len(token) >= 32, "authorize produced no token")
+    env.env["SCRY_GLASS_AUTH_TOKEN"] = token
+    opened = env.open(*grey_args(env))
+    pid = opened.data["pid"]
+    opens = host.ops("session.open")
+    check(len(opens) == 1 and opens[0]["params"].get("auth_token") == token, "token not forwarded to Scry.app")
+    check(opens[0]["params"]["attach_mode"] == "greybox", f"open params {opens[0]['params']}")
+    check(host.active().grant["kind"] == "timed", "token did not select the timed grant")
+    dpid = env.daemon_pid()
+    denv = process_env(dpid)
+    check("SCRY_STATE_DIR=" in denv, f"ps eww shows no environment for scryd: {denv[:200]}")
+    check(token not in denv and "SCRY_GLASS_AUTH_TOKEN" not in denv, "token reached scryd's environment")
+    report = env.env_report(pid)["env"]
+    check(report.get("SCRY_GLASS_AUTH_TOKEN") is None and report.get("SCRY_GLASS_HOST_SOCKET") is None, f"{report}")
+    check(token not in process_env(pid), "token reached the target's environment")
+    env.js("see")
+    env.js("click", "@e1")
+    build_env = env.root / "build.env"
+    reloaded = env.js("reload", "--build", f"env > {build_env}")
+    new_pid = reloaded.data["pid"]
+    env.extra_pids.add(new_pid)
+    text = build_env.read_text()
+    check("SCRY_STATE_DIR=" in text, "build env capture is empty")
+    check(token not in text and "SCRY_GLASS_AUTH_TOKEN" not in text, "token reached the build command env")
+    check(env.env_report(new_pid)["env"].get("SCRY_GLASS_AUTH_TOKEN") is None, "token reached the reloaded target")
+    check(len(host.ops("session.open")) == 1 and len(host.ops("session.begin_reload")) == 1, f"{host.ops()}")
+    out = env.root / "t.scry"
+    env.js("keep", "t", "--out", str(out))
+    env.js("film", "--live")
+    del env.env["SCRY_GLASS_AUTH_TOKEN"]
+    env.js("close")
+    host.wait_idle()
+    leaks = [str(p) for p, data in tree_bytes(env.state) + tree_bytes(env.work) + [(out, out.read_bytes())]
+             if token.encode() in data]
+    check(not leaks, f"token persisted in {leaks}")
+    check(not any(token in entry for entry in env.transcript.entries), "token appeared in a receipt or stderr")
+    check(token not in "\n".join(host.log), "mock host log is expected to redact tokens")
+
+
+@test("glass_host_prelaunch_failures_preserve_layout_session")
+def t_prelaunch(env: Env) -> None:
+    host = glass_host_env(env)
+    layout = env.open("--probe-dylib", str(env.runner.inject))
+    pid = layout.data["pid"]
+    env.js("see")
+    env.js("click", "@e1")
+    running = env.open(*grey_args(env), expect=1)
+    check(running.error_code == "SESSION_EXISTS" and host.ops() == [], "open over a running session reached Scry.app")
+    for code in ("HOST_AUTH_DENIED", "HOST_LEASE_BUSY", "HOST_SESSION_LOCKED"):
+        host.open_error = (code, f"mock {code}")
+        res = env.js("stage", "glass", "--host", "local", expect=1)
+        check(res.error_code == code, f"prelaunch error {res.error_code}, expected {code}")
+        st = env.js("status").data
+        check(st["state"] == "running" and st["pid"] == pid and st.get("stage") == "layout", f"{code}: {st}")
+        check("glass_host" not in st, f"{code}: failed prelaunch attached host info {st.get('glass_host')}")
+        check(pid_alive(pid) and status_value(env) == "clicked Stop #1", f"{code}: layout session state lost")
+        check(len(env.env_reports()) == 1, f"{code}: a target was spawned before Scry.app approved")
+    check(len(host.ops("session.open")) == 3 and host.ops("session.attach_target") == [], f"{host.ops()}")
+    host.open_error = None
+    host.scenario("version")
+    version = env.js("stage", "glass", "--host", "local", expect=1)
+    check(version.error_code == "HOST_VERSION_MISMATCH", f"version prelaunch {version.error_code}")
+    check(env.js("status").data["pid"] == pid, "version mismatch replaced the layout session")
+    check([r["params"].get("client_role") for r in host.ops("host.status")][-1] == "daemon", "daemon status role")
+
+
+@test("glass_host_postlaunch_attach_failure_terminates_new_target")
+def t_postlaunch(env: Env) -> None:
+    host = glass_host_env(env)
+    layout = env.open("--probe-dylib", str(env.runner.inject))
+    old = layout.data["pid"]
+    host.attach_error = ("HOST_TARGET_FORBIDDEN", "mock refuses this target")
+    res = env.js("stage", "glass", "--host", "local", expect=1)
+    check(res.error_code == "HOST_TARGET_FORBIDDEN", f"attach error {res.error_code}")
+    attaches = host.ops("session.attach_target")
+    check(len(attaches) == 1, f"expected one attach_target, saw {attaches}")
+    spawned = int(attaches[0]["params"]["pid"])
+    check(spawned != old, "attach_target named the old layout target")
+    env.wait_for(lambda: not pid_alive(spawned), 5, "new target termination after attach failure")
+    env.wait_for(lambda: not pid_alive(old), 5, "replaced layout target exit")
+    host.wait_idle()
+    check(env.js("status").data["running"] is False, "failed attach left a running session")
+    host.attach_error = None
+    env.js("close")
+    ok = env.open(*grey_args(env))
+    check(ok.data["glass_host"]["connected"] is True, f"host session after recovery {ok.data.get('glass_host')}")
+
+
+@test("glass_host_greybox_session_live_film_reload_close")
+def t_greybox(env: Env) -> None:
+    host = glass_host_env(env)
+    opened = env.open(*grey_args(env))
+    pid = opened.data["pid"]
+    fid = opened.result["fidelity"]
+    check(fid["stage"] == "glass" and fid["host"] == "local", f"fidelity {fid}")
+    check(fid["sandbox"]["enforced"] is True and fid["sandbox"]["attach_mode"] == "greybox", f"sandbox {fid}")
+    gh = opened.data["glass_host"]
+    check(gh["owner"] == "Scry.app" and gh["attach_mode"] == "greybox" and gh["connected"] is True, f"{gh}")
+    check(gh["sandbox_enforced"] is True and gh["grant_kind"] == "once", f"{gh}")
+    session = host.active()
+    env_rep = env.env_report(pid)["env"]
+    check(env_rep["SCRY_PROBE_SOCKET"] == session.probe_socket, f"probe socket {env_rep['SCRY_PROBE_SOCKET']}")
+    check(env_rep.get("SCRY_PROBE_DISABLE_OFFSCREEN") == "1", "host sessions must disable offscreen capture")
+    check(env_rep.get("SCRY_STAGE") == "glass" and env_rep.get("SCRY_HOST") == "local", f"{env_rep}")
+    params = host.ops("session.open")[0]["params"]
+    check(params["target_binary"] == os.path.realpath(env.mock) and params["sandbox_mode"] == "deny-default", f"{params}")
+    check(params["opt_in_host_lease"] is True and params["evidence_dir"].startswith(os.path.realpath(env.state)), f"{params}")
+    check("auth_token" not in params, "an untokened open sent an auth_token")
+    see = env.js("see")
+    check(element(see, "@e1")["title"] == "Stop", "see through Scry.app relay")
+    env.js("click", "@e1")
+    check(status_value(env) == "clicked Stop #1", "click through Scry.app relay")
+    film = env.js("film", "--live")
+    check(film.data.get("live_capture") is True and film.data.get("continuous") is True, f"film {film.data}")
+    check(len(film.data["frames"]) == 3 and film.data["runs"] == [1, 1, 1], f"film frames {film.data}")
+    check(len(host.ops("film")) == 1, "film --live did not reach Scry.app")
+    bad = env.js("film", "--live", "--duration-ms", "20000", expect=2)
+    check(bad.error_code == "CLI_USAGE", "duration bound")
+    reload = env.js("reload", expect=1)
+    check(reload.error_code == "HOST_AUTH_REQUIRED", f"once-grant reload {reload.error_code}")
+    st = env.js("status").data
+    check(st["running"] is True and st["pid"] == pid and pid_alive(pid), f"failed reload replaced the session {st}")
+    check(st["glass_host"]["connected"] is True and host.active() is session, "failed reload dropped the host link")
+    check(status_value(env) == "clicked Stop #1", "failed reload lost state")
+    check(len(host.ops("session.open")) == 1, "reload reopened instead of using begin_reload")
+    env.js("close")
+    env.wait_for(lambda: not pid_alive(pid), 5, "target exit on close")
+    host.wait_idle()
+    check(env.js("host", "status").data["reachable"] is True, "close stopped the host service")
+
+
+@test("glass_host_timed_grant_reload_reuses_connection")
+def t_reload_host(env: Env) -> None:
+    host = glass_host_env(env)
+    _, token = authorize_fd(env)
+    rfd, wfd = os.pipe()
+    os.write(wfd, (token + "\n").encode())
+    os.close(wfd)
+    try:
+        opened = env.open(*grey_args(env), "--auth-token-fd", str(rfd), pass_fds=(rfd,))
+    finally:
+        os.close(rfd)
+    check(host.ops("session.open")[0]["params"].get("auth_token") == token, "--auth-token-fd not forwarded")
+    pid = opened.data["pid"]
+    session = host.active()
+    old_socket = session.probe_socket
+    env.js("see")
+    env.js("click", "@e1")
+    reloaded = env.js("reload", "--replay")
+    new_pid = reloaded.data["pid"]
+    env.extra_pids.add(new_pid)
+    check(new_pid != pid and pid_alive(new_pid), "reload did not respawn")
+    env.wait_for(lambda: not pid_alive(pid), 5, "old target exit after reload")
+    check(host.active() is session and len(host.ops("session.open")) == 1, "reload opened a second host session")
+    begins = host.ops("session.begin_reload")
+    check(len(begins) == 1 and begins[0]["conn"] == host.ops("session.open")[0]["conn"], "begin_reload connection")
+    new_socket = env.env_report(new_pid)["env"]["SCRY_PROBE_SOCKET"]
+    check(new_socket == session.probe_socket and new_socket != old_socket, "reload did not use a fresh probe socket")
+    check(reloaded.data["glass_host"]["reloads"] == 1, f"reload count {reloaded.data['glass_host']}")
+    check(status_value(env) == "clicked Stop #1", "replay through the reloaded host session")
+    film = env.js("film", "--live")
+    check(film.data["live_capture"] is True, "film --live after reload")
+    env.js("close")
+    host.wait_idle()
+
+
+@test("glass_host_blackbox_session_reports_unenforced_sandbox")
+def t_blackbox(env: Env) -> None:
+    host = glass_host_env(env)
+    opened = env.open(*BLACK_ARGS)
+    pid = opened.data["pid"]
+    gh = opened.data["glass_host"]
+    check(gh["attach_mode"] == "blackbox" and gh["sandbox_mode"] == "none" and gh["probe_socket"] == "", f"{gh}")
+    sandbox = opened.result["fidelity"]["sandbox"]
+    check(sandbox["enforced"] is False and "not enforced" in sandbox["note"], f"sandbox {sandbox}")
+    env_rep = env.env_report(pid)["env"]
+    check(env_rep.get("SCRY_PROBE_SOCKET") is None and env_rep.get("DYLD_INSERT_LIBRARIES") is None, f"{env_rep}")
+    check(host.ops("session.open")[0]["params"]["sandbox_mode"] == "none", "blackbox sandbox mode")
+    see = env.js("see")
+    check(element(see, "@e1")["identifier"] == "stop", "blackbox see")
+    clicked = env.js("click", "@e1", expect=1)
+    check(clicked.codes() == ["NO_EFFECT"], f"blackbox click findings {clicked.codes()}")
+    film = env.js("film", "--live")
+    check(film.data["live_capture"] is True and len(film.data["frames"]) == 3, f"blackbox film {film.data}")
+    env.js("close")
+    env.wait_for(lambda: not pid_alive(pid), 5, "blackbox target exit on close")
+    host.wait_idle()
+    check(env.js("host", "status").data["reachable"] is True, "close stopped the host service")
+
+
+@test("glass_host_termination_and_disconnect_are_not_target_crashes")
+def t_host_loss(env: Env) -> None:
+    host = glass_host_env(env)
+    _, token = authorize_fd(env)
+    env.env["SCRY_GLASS_AUTH_TOKEN"] = token
+    first = env.open(*grey_args(env))
+    del env.env["SCRY_GLASS_AUTH_TOKEN"]
+    pid = first.data["pid"]
+    env.js("see")
+    revoked = env.js("host", "revoke", "--all")
+    check(revoked.data["stopped_active_session"] is True, f"revoke {revoked.data}")
+    host.wait_idle()
+    res = env.js("see", expect=1)
+    check(res.error_code == "HOST_AUTH_REVOKED", f"after revoke {res.error_code}")
+    st = env.js("status").data
+    check(st["glass_host"]["termination_code"] == "HOST_AUTH_REVOKED", f"status {st.get('glass_host')}")
+    check("TARGET_CRASH" not in json.dumps(st), "host revocation reported as a target crash")
+    env.js("close")
+    env.wait_for(lambda: not pid_alive(pid), 5, "target exit after revoked session close")
+    second = env.open(*grey_args(env))
+    pid2 = second.data["pid"]
+    env.js("see")
+    host.end_session("drop")
+    lost = env.js("see", expect=1)
+    check(lost.error_code == "HOST_DISCONNECTED", f"after drop {lost.error_code}")
+    check("TARGET_CRASH" not in lost.codes(), f"host drop reported as a crash: {lost.codes()}")
+    st = env.js("status").data
+    check(st["glass_host"]["termination_code"] == "HOST_DISCONNECTED" and "TARGET_CRASH" not in json.dumps(st), f"{st}")
+    check((st.get("exit") or {}).get("signal_name", "") in ("SIGTERM", "SIGKILL", ""), f"target exit {st.get('exit')}")
+    env.wait_for(lambda: not pid_alive(pid2), 5, "scryd stopping the target after the host link dropped")
+    env.js("close")
+
+
+@test("production_binaries_ignore_mock_glass_bypasses")
+def t_zero_bypass(env: Env) -> None:
+    for binary in (env.runner.scry, env.runner.scryd):
+        data = binary.read_bytes()
+        for marker in (b"SCRY_ALLOW_MOCK_GLASS_HOST", b"SCRY_ALLOW_DIRECT_GLASS_MOCK"):
+            check(marker not in data, f"{binary.name} contains {marker.decode()}")
+    for binary in (env.runner.scry_test, env.runner.scryd_test):
+        data = binary.read_bytes()
+        check(b"SCRY_ALLOW_MOCK_GLASS_HOST" in data and b"SCRY_ALLOW_DIRECT_GLASS_MOCK" in data, f"{binary} lacks gates")
+    env.env["SCRY_ALLOW_MOCK_GLASS_HOST"] = "1"
+    env.env["SCRY_ALLOW_DIRECT_GLASS_MOCK"] = "1"
+    env.env["SCRY_APP_BUNDLE"] = str(env.fake_app())
+    host = env.mock_host()
+    status = env.js("host", "status", expect=1)
+    check(status.error_code == "HOST_INSTALLATION_MISMATCH", f"production host status {status.error_code}")
+    check(status.data.get("mock_host") is False and status.data.get("peer_trusted") is False, f"{status.data}")
+    doctor = env.js("doctor")
+    check(stage_of(doctor)["code"] == "HOST_INSTALLATION_MISMATCH", f"production doctor {stage_of(doctor)}")
+    blocked = env.open(*BLACK_ARGS, expect=1)
+    check(blocked.error_code == "HOST_INSTALLATION_MISMATCH", f"production open {blocked.error_code}")
+    grey = env.open(*grey_args(env), expect=1)
+    check(grey.error_code == "HOST_INSTALLATION_MISMATCH", f"production grey open {grey.error_code}")
+    check(env.env_reports() == [], "production scryd spawned a target through a mock host")
+    check(host.ops() == [], f"production binaries talked to an untrusted host: {host.ops()}")
+
+
+@test("daemon_signature_mismatch_sends_nothing")
+def t_daemon_mismatch(env: Env) -> None:
+    short = tempfile.mkdtemp(prefix="scry-fd-", dir="/tmp")
+    env.short_dirs.add(short)
+    path = f"{short}/d.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(4)
+    received: list[bytes] = []
+    accepted: list[int] = []
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            accepted.append(1)
+            conn.settimeout(5)
+            data = b""
+            try:
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+            received.append(data)
+            conn.close()
+
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        env.env["SCRY_SOCKET"] = path
+        env.env["SCRY_GLASS_AUTH_TOKEN"] = "secret-token-0123456789"
+        res = env.js("open", env.mock, *BLACK_ARGS, expect=1)
+        check(res.error_code == "DAEMON_SIGNATURE_MISMATCH", f"fake daemon accepted: {res.error_code}")
+        check("scry shutdown" in res.doc["error"]["message"], "mismatch error lacks recovery")
+        del env.env["SCRY_GLASS_AUTH_TOKEN"]
+        text = subprocess.run([str(env.scry_bin), "reload"], capture_output=True, text=True, env=env.env, cwd=env.work)
+        check(text.returncode == 1 and "scryd socket is served by" in text.stderr, f"text mismatch {text.stderr}")
+        env.wait_for(lambda: len(received) == 2, 5, "fake daemon connections to close")
+        check(received == [b"", b""], f"scry sent bytes to an unverified scryd: {received}")
+    finally:
+        server.close()
+        os.unlink(path)
+        os.rmdir(short)
+        env.short_dirs.discard(short)
+        env.env.pop("SCRY_SOCKET", None)
+
+
 class Runner:
-    def __init__(self, build: Path, verbose: bool) -> None:
+    def __init__(self, build: Path, test_build: Path, verbose: bool) -> None:
         self.build = build
         self.verbose = verbose
         self.scry = build / "scry"
         self.scryd = build / "scryd"
         self.mock = build / "mock_probe"
         self.inject = build / "mock_inject.dylib"
+        self.scry_test = test_build / "scry-test"
+        self.scryd_test = test_build / "scryd-test"
         self.receipts_checked = 0
 
     def make_env(self, name: str, opts: dict) -> Env:
@@ -1589,6 +2681,7 @@ class Runner:
 def main() -> int:
     parser = argparse.ArgumentParser(description="scry Tier 1 CLI/daemon/world end-to-end tests")
     parser.add_argument("--build", default=str(Path(__file__).resolve().parents[2] / "build"))
+    parser.add_argument("--test-build", default=str(Path(__file__).resolve().parent / "build"))
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("filters", nargs="*")
@@ -1597,8 +2690,9 @@ def main() -> int:
         for name, _, _ in TESTS:
             print(name)
         return 0
-    runner = Runner(Path(args.build).resolve(), args.verbose)
-    missing = [p for p in (runner.scry, runner.scryd, runner.mock, runner.inject) if not p.exists()]
+    runner = Runner(Path(args.build).resolve(), Path(args.test_build).resolve(), args.verbose)
+    missing = [p for p in (runner.scry, runner.scryd, runner.mock, runner.inject, runner.scry_test, runner.scryd_test)
+               if not p.exists()]
     if missing:
         print(f"tests/cli: missing build artifacts: {', '.join(map(str, missing))}", file=sys.stderr)
         return 1

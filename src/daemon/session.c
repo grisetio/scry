@@ -5,6 +5,10 @@
 
 static Session *sessions;
 
+Session *session_first(void) {
+    return sessions;
+}
+
 Session *session_find(const char *name) {
     for (Session *s = sessions; s; s = s->next) {
         if (eq(s->name, name)) return s;
@@ -38,13 +42,9 @@ void session_stop(Session *s, State state) {
     s->state = state;
     if (was_running && state != CRASHED) probe_quit(s);
     probe_disconnect(s);
-    terminate_glass(s);
     terminate_target(s);
-    if (*s->glass_socket) {
-        scry_ipc_cleanup_socket(s->glass_socket, s->glass_link);
-        s->glass_socket[0] = s->glass_link[0] = 0;
-    }
-    s->glass_log[0] = 0;
+    s->glass_host_owned = false;
+    s->host_probe_socket[0] = 0;
     if (*s->socket) {
         scry_ipc_cleanup_socket(s->socket, s->link);
         s->socket[0] = s->link[0] = 0;
@@ -71,6 +71,7 @@ void session_free(Session *s) {
     free(s->history);
     free(s->name);
     json_decref(s->hello);
+    json_decref(s->host_info);
     json_decref(s->options);
     json_decref(s->exit_info);
     json_decref(s->initial);
@@ -105,12 +106,19 @@ void check_crash(Session *s) {
     if (s->state != RUNNING) return;
     bool exited = child_exited(s);
     if (!exited && s->probe >= 0) return;
-    if (!exited) {
+    if (!exited && s->glass_host_owned) probe_lost(s);
+    if (!exited && !s->glass_host_owned) {
         uint64_t deadline = scry_monotonic_ns() + 20 * NS_PER_MS;
         while (!child_exited(s) && scry_monotonic_ns() < deadline) poll(NULL, 0, 1);
     }
     session_stop(s, CRASHED);
     ScryFinding f = {.severity = SCRY_SEVERITY_FAIL, .action_id = s->active};
+    const char *host_code = host_stop_code(s);
+    if (host_code) {
+        snprintf(f.summary, sizeof(f.summary), "%s %s", host_code, s->host_termination_msg);
+        add_finding(s, &f, host_code);
+        return;
+    }
     snprintf(f.summary, sizeof(f.summary), "TARGET_CRASH %s exit=%lld %s",
              str(s->exit_info, "signal_name", ""), (long long)integer(s->exit_info, "exit_code", -1),
              str(s->exit_info, "stderr_tail", ""));
@@ -154,10 +162,20 @@ json_t *session_status(Session *s) {
         json_object_update_missing(info, s->exit_info);
     }
     if (s->world) PUT(info, "world_map", scry_world_build_map_json(s->world));
+    if (s->host_info) {
+        json_t *host = json_deep_copy(s->host_info);
+        PUT(host, "connected", json_boolean(s->glass_host_owned && s->probe >= 0));
+        PUT(host, "sandbox", host_sandbox_json(s));
+        if (*s->host_termination_code) {
+            PUT(host, "termination_code", json_string(s->host_termination_code));
+            PUT(host, "termination_message", json_string(s->host_termination_msg));
+        }
+        PUT(info, "glass_host", host);
+    }
     return info;
 }
 
-static bool paths(Session *s) {
+static bool session_dirs(Session *s) {
     char safe[SCRY_MAX_ID];
     size_t n = strlen(s->name);
     bool simple = n > 0 && n < sizeof(safe) && s->name[0] != '.';
@@ -167,22 +185,26 @@ static bool paths(Session *s) {
     }
     if (simple) COPY(safe, s->name);
     else snprintf(safe, sizeof(safe), ".%016llx", (unsigned long long)scry_fnv1a_64(s->name, n));
-    char home[SCRY_MAX_PATH];
     struct stat st;
-    if (s->isolated) {
+    if (s->isolated && !*s->dir) {
         char tmp[SCRY_MAX_PATH];
         if (snprintf(tmp, sizeof(tmp), "%s/sessions/.replay-XXXXXX", state_dir) >= (int)sizeof(tmp) ||
             !ensure_parent(tmp) || !mkdtemp(tmp)) return false;
         COPY(s->dir, tmp);
-    } else if (snprintf(s->dir, sizeof(s->dir), "%s/sessions/%s", state_dir, safe) >= (int)sizeof(s->dir))
+    } else if (!s->isolated && snprintf(s->dir, sizeof(s->dir), "%s/sessions/%s", state_dir, safe) >= (int)sizeof(s->dir))
         return false;
     if (snprintf(s->log, sizeof(s->log), "%s/target.log", s->dir) >= (int)sizeof(s->log) ||
-        snprintf(home, sizeof(home), "%s/home-XXXXXX", s->dir) >= (int)sizeof(home) ||
-        scry_ipc_mkdir_p(s->dir, 0700) || lstat(s->dir, &st) || !S_ISDIR(st.st_mode) ||
-        !mkdtemp(home)) return false;
-    COPY(s->home, home);
+        scry_ipc_mkdir_p(s->dir, 0700) || lstat(s->dir, &st) || !S_ISDIR(st.st_mode)) return false;
     return snprintf(s->evidence, sizeof(s->evidence), "%s/evidence", s->dir) < (int)sizeof(s->evidence) &&
            !scry_ipc_mkdir_p(s->evidence, 0700) && !chmod(s->evidence, 0700);
+}
+
+static bool paths(Session *s) {
+    char home[SCRY_MAX_PATH];
+    if (!session_dirs(s) || snprintf(home, sizeof(home), "%s/home-XXXXXX", s->dir) >= (int)sizeof(home) ||
+        !mkdtemp(home)) return false;
+    COPY(s->home, home);
+    return true;
 }
 
 static int listen_probe(Session *s) {
@@ -210,8 +232,40 @@ bool session_start(Action *a, json_t *options, json_t *initial) {
         json_decref(opts);
         return false;
     }
+    json_object_del(opts, "auth_token");
+    bool host = host_glass_options(opts);
+    bool reuse = host && eq(a->cmd, "reload") && s->state == RUNNING && s->glass_host_owned && s->probe >= 0;
+    int host_fd = -1;
+    Line host_line = {0};
+    json_t *ready = NULL;
+    if (host) {
+        bool ok;
+        if (reuse) {
+            ok = host_begin_reload(a, opts, &ready);
+            if (ok) {
+                host_fd = s->probe;
+                host_line = s->line;
+                s->probe = -1;
+                s->line = (Line){0};
+            }
+        } else if (!session_dirs(s)) {
+            reject(a, "SESSION_DIRECTORY", "Cannot create session evidence directory: %s", strerror(errno));
+            ok = false;
+        } else ok = host_prelaunch(a, opts, &host_fd, &host_line, &ready);
+        if (!ok) {
+            json_decref(opts);
+            attach_status(a);
+            return false;
+        }
+    }
     json_incref(initial);
     session_stop(s, CLOSED);
+    s->host_termination_code[0] = 0;
+    s->host_termination_msg[0] = 0;
+    if (!reuse) {
+        json_decref(s->host_info);
+        s->host_info = NULL;
+    }
     pthread_mutex_lock(&s->history->lock);
     s->history->event_count = 0;
     s->history->finding_count = 0;
@@ -227,19 +281,19 @@ bool session_start(Action *a, json_t *options, json_t *initial) {
     s->advertised = 0;
     s->image_rev = s->generation = 0;
     s->look = s->metrics = SUPPORT_UNKNOWN;
-    s->evidence[0] = 0;
     json_object_clear(s->values);
     json_object_clear(s->reported_static);
     json_array_clear(s->samples);
     if (!paths(s)) reject(a, "SESSION_DIRECTORY", "Cannot create isolated home: %s", strerror(errno));
     if (!a->error) start_world(a, initial);
     json_decref(initial);
+    if (host) host_adopt(s, host_fd, &host_line, ready, opts);
     int listener = -1;
-    if (!a->error) {
+    if (!a->error && !host) {
         listener = listen_probe(s);
         if (listener < 0) reject(a, "PROBE_SOCKET", "Cannot listen for probe: %s", strerror(errno));
     }
-    if (!a->error && spawn_target(a) && probe_hello(a, listener)) {
+    if (!a->error && spawn_target(a) && (host ? host_attach(a) : probe_hello(a, listener))) {
         json_t *clock = GET(s->initial, "clock");
         if (flag(clock, "frozen")) {
             json_t *params = json_pack("{s:s,s:s,s:O}", "action", "freeze", "op", "freeze", "clock", clock);

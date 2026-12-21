@@ -821,7 +821,8 @@ static void write_env_report(int argc, char **argv, const char *marker) {
     if (!ctl_dir[0]) return;
     const char *keys[] = {"CFFIXED_USER_HOME", "HOME", "SCRY_PROBE_SOCKET", "SCRY_WORLD_MAP", "SCRY_SANDBOX_MODE",
                           "SCRY_STAGE", "SCRY_HOST", "DYLD_INSERT_LIBRARIES", "SCRY_MOCK_INJECTED",
-                          "SCRY_PROBE_EVIDENCE_DIR", "SCRY_MOCK_EXTRA"};
+                          "SCRY_PROBE_EVIDENCE_DIR", "SCRY_MOCK_EXTRA", "SCRY_GLASS_AUTH_TOKEN",
+                          "SCRY_PROBE_DISABLE_OFFSCREEN", "SCRY_GLASS_HOST_SOCKET"};
     json_t *env = json_object();
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const char *v = getenv(keys[i]);
@@ -883,6 +884,13 @@ int main(int argc, char **argv) {
         return exit_before_hello;
     }
     const char *sock = getenv("SCRY_PROBE_SOCKET");
+    const char *hosted = getenv("SCRY_PROBE_DISABLE_OFFSCREEN");
+    if ((!sock || !*sock) && hosted && strcmp(hosted, "1") == 0) {
+        for (;;) {
+            usleep(CTL_POLL_MS * 1000);
+            poll_ctl();
+        }
+    }
     if (!sock || !*sock) {
         fprintf(stderr, "mock_probe: SCRY_PROBE_SOCKET is not set\n");
         return 65;

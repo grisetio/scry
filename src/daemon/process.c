@@ -30,7 +30,8 @@ static bool find_binary(const char *binary, char *out) {
 }
 
 static const char *reserved_env[] = {SCRY_ENV_PROBE_SOCKET, SCRY_ENV_PROBE_EVIDENCE_DIR, SCRY_ENV_WORLD_MAP,
-                                     SCRY_ENV_SANDBOX_MODE, "DYLD_INSERT_LIBRARIES", "HOME", "CFFIXED_USER_HOME"};
+                                     SCRY_ENV_SANDBOX_MODE, "DYLD_INSERT_LIBRARIES", "HOME", "CFFIXED_USER_HOME",
+                                     SCRY_ENV_GLASS_AUTH_TOKEN};
 
 static bool executable_dir(char *out, size_t size) {
     char raw[SCRY_MAX_PATH], real[SCRY_MAX_PATH];
@@ -78,10 +79,6 @@ static bool resolve_tool_binary(const char *env_name, const char *bin_name, cons
         *slash = 0;
     }
     return false;
-}
-
-bool resolve_glassd(char *out) {
-    return resolve_tool_binary(SCRY_ENV_GLASS_BIN, "scry-glassd", "src/glass/build/scry-glassd", out);
 }
 
 bool resolve_vmd(char *out) {
@@ -145,8 +142,12 @@ static bool user_env(Action *a, json_t *options) {
 }
 
 static bool allow_direct_glass_mock(json_t *options) {
-    return eq(getenv(SCRY_ENV_ALLOW_DIRECT_GLASS_MOCK), "1") &&
-           eq(str(options, "probe_dylib", ""), SCRY_PROBE_DYLIB_NONE);
+    return scry_direct_glass_mock_enabled() && eq(str(options, "probe_dylib", ""), SCRY_PROBE_DYLIB_NONE);
+}
+
+bool host_glass_options(json_t *options) {
+    return eq(str(options, "stage", ""), "glass") && eq(str(options, "host", ""), "local") &&
+           !allow_direct_glass_mock(options);
 }
 
 bool validate_stage_backend(Action *a, json_t *options) {
@@ -165,19 +166,7 @@ bool validate_stage_backend(Action *a, json_t *options) {
         return false;
     }
     if (eq(host, "local")) {
-        const char *explicit_glass = getenv(SCRY_ENV_GLASS_BIN);
-        if (allow_direct_glass_mock(options) && !(explicit_glass && *explicit_glass)) {
-            json_object_del(options, "glass_bin");
-            return true;
-        }
-        char glassd[SCRY_MAX_PATH] = "";
-        if (!resolve_glassd(glassd)) {
-            reject(a, "STAGE_UNAVAILABLE",
-                   "glass/local is unavailable: scry-glassd binary not found (set %s or install it beside scryd)",
-                   SCRY_ENV_GLASS_BIN);
-            return false;
-        }
-        PUT(options, "glass_bin", json_string(glassd));
+        json_object_del(options, "glass_bin");
         return true;
     }
     if (eq(host, "vm")) {
@@ -285,73 +274,6 @@ static pid_t spawn_logged(char *const argv[], char *const env[], const char *pat
     return pid;
 }
 
-static bool wait_socket_ready(Session *s, const char *path, int timeout_ms) {
-    uint64_t deadline = scry_monotonic_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 2000) * NS_PER_MS;
-    while (scry_monotonic_ns() < deadline) {
-        struct stat st;
-        if (!stat(path, &st) && S_ISSOCK(st.st_mode)) return true;
-        if (glass_exited(s)) return false;
-        poll(NULL, 0, 10);
-    }
-    return false;
-}
-
-static bool spawn_glassd_host(Action *a, const char *glassd, bool with_probe) {
-    Session *s = a->s;
-    if (snprintf(s->glass_log, sizeof(s->glass_log), "%s/glass.log", s->dir) >= (int)sizeof(s->glass_log)) {
-        reject(a, "SPAWN_FAILED", "Glass log path is too long");
-        return false;
-    }
-    if (with_probe) {
-        if (scry_ipc_resolve_socket_path(s->dir, "glass-probe.sock", s->glass_socket, sizeof(s->glass_socket),
-                                         s->glass_link, sizeof(s->glass_link))) {
-            reject(a, "PROBE_SOCKET", "Cannot resolve glass probe socket path");
-            return false;
-        }
-        scry_ipc_cleanup_socket(s->glass_socket, s->glass_link);
-    }
-    char pid_str[32] = "";
-    char *argv[18];
-    size_t n = 0;
-    argv[n++] = (char *)glassd;
-    argv[n++] = "--mode";
-    argv[n++] = "host-lease";
-    argv[n++] = "--opt-in-host-lease";
-    argv[n++] = "--connect-socket";
-    argv[n++] = s->socket;
-    argv[n++] = "--evidence-dir";
-    argv[n++] = s->evidence;
-    argv[n++] = "--lease-owner";
-    argv[n++] = s->name;
-    if (with_probe) {
-        argv[n++] = "--probe-socket";
-        argv[n++] = s->glass_socket;
-    } else if (s->pid > 0) {
-        snprintf(pid_str, sizeof(pid_str), "%d", (int)s->pid);
-        argv[n++] = "--target-pid";
-        argv[n++] = pid_str;
-    }
-    argv[n] = NULL;
-    s->glass_pid = spawn_logged(argv, NULL, s->glass_log);
-    if (s->glass_pid <= 0) {
-        reject(a, "SPAWN_FAILED", "Cannot start scry-glassd: %s", strerror(errno));
-        return false;
-    }
-    if (with_probe) {
-        int wait_ms = s->timeout_ms > 2000 ? 2000 : s->timeout_ms;
-        if (!wait_socket_ready(s, s->glass_socket, wait_ms)) {
-            json_t *tail = read_tail(s->glass_log);
-            const char *msg = json_string_value(tail);
-            reject(a, "STAGE_UNAVAILABLE", "scry-glassd failed to bind probe socket: %s",
-                   msg && *msg ? msg : "timed out waiting for scry-glassd");
-            json_decref(tail);
-            terminate_glass(s);
-            return false;
-        }
-    }
-    return true;
-}
-
 bool spawn_target(Action *a) {
     Session *s = a->s;
     json_t *options = s->options;
@@ -359,24 +281,18 @@ bool spawn_target(Action *a) {
     json_t *map = scry_world_build_map_json(s->world);
     char *mapping = json_dumps(map, JSON_COMPACT | JSON_SORT_KEYS);
     PUT(a->data, "world_map", map);
-    const char *glassd = str(options, "glass_bin", NULL);
     const char *dylib = str(options, "probe_dylib", NULL);
     bool use_dylib = dylib && *dylib && !eq(dylib, SCRY_PROBE_DYLIB_NONE);
-    bool use_glass = glassd && *glassd;
-    if (use_glass && use_dylib) {
-        if (!spawn_glassd_host(a, glassd, true)) {
-            free(mapping);
-            return false;
-        }
-    }
+    bool host = s->glass_host_owned;
     const char *sandbox = eq(str(options, "sandbox_mode", "deny-default"), "observe") ? "record" : "deny";
-    const char *probe_sock = !use_glass ? s->socket : use_dylib ? s->glass_socket : NULL;
+    const char *probe_sock = !host ? s->socket : *s->host_probe_socket ? s->host_probe_socket : NULL;
     const char *keys[] = {SCRY_ENV_PROBE_SOCKET, SCRY_ENV_WORLD_MAP, SCRY_ENV_SANDBOX_MODE,
                           SCRY_ENV_PROBE_EVIDENCE_DIR, "CFFIXED_USER_HOME", "HOME", "DYLD_INSERT_LIBRARIES",
-                          "SCRY_STAGE", "SCRY_HOST", "SCRY_PROBE_DISABLE_OFFSCREEN"};
+                          "SCRY_STAGE", "SCRY_HOST", "SCRY_PROBE_DISABLE_OFFSCREEN", SCRY_ENV_GLASS_AUTH_TOKEN,
+                          SCRY_ENV_GLASS_HOST_SOCKET};
     const char *values[] = {probe_sock, mapping, sandbox, s->evidence, s->home, s->home,
                             use_dylib ? dylib : NULL, str(options, "stage", "layout"),
-                            str(options, "host", "local"), use_glass ? "1" : NULL};
+                            str(options, "host", "local"), host ? "1" : NULL, NULL, NULL};
     char **parent = *_NSGetEnviron();
     size_t entries = 0, used = 0, extra = json_object_size(user);
     while (parent[entries]) entries++;
@@ -422,15 +338,8 @@ bool spawn_target(Action *a) {
     free(argv);
     free(env);
     if (!ok) {
-        terminate_glass(s);
         reject(a, "SPAWN_FAILED", "Cannot start target: %s", strerror(saved));
         return false;
-    }
-    if (use_glass && !use_dylib) {
-        if (!spawn_glassd_host(a, glassd, false)) {
-            terminate_target(s);
-            return false;
-        }
     }
     return true;
 }
@@ -447,35 +356,6 @@ static void remember_exit(Session *s, int status) {
         WIFEXITED(status) ? json_integer(WEXITSTATUS(status)) : json_null(),
         "signal", signo, "signal_name", name, "stderr_tail", read_tail(s->log));
     s->pid = 0;
-}
-
-bool glass_exited(Session *s) {
-    if (s->glass_pid <= 0) return false;
-    int status;
-    pid_t result = waitpid(s->glass_pid, &status, WNOHANG);
-    if (result > 0 || (result < 0 && errno == ECHILD)) {
-        s->glass_pid = 0;
-        return true;
-    }
-    return false;
-}
-
-void terminate_glass(Session *s) {
-    if (s->glass_pid <= 0) return;
-    if (glass_exited(s)) return;
-    kill(s->glass_pid, SIGTERM);
-    uint64_t deadline = scry_monotonic_ns() + 200 * NS_PER_MS;
-    while (scry_monotonic_ns() < deadline) {
-        if (glass_exited(s)) return;
-        poll(NULL, 0, 5);
-    }
-    kill(s->glass_pid, SIGKILL);
-    int status;
-    pid_t rc;
-    do {
-        rc = waitpid(s->glass_pid, &status, 0);
-    } while (rc < 0 && errno == EINTR);
-    s->glass_pid = 0;
 }
 
 bool child_exited(Session *s) {

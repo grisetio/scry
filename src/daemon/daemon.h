@@ -3,6 +3,7 @@
 
 #define _DARWIN_C_SOURCE
 #include "scry/ipc.h"
+#include "glass_host_client.h"
 #include "world.h"
 #include <errno.h>
 #include <limits.h>
@@ -102,12 +103,13 @@ typedef struct Session {
     char *name;
     char dir[SCRY_MAX_PATH], home[SCRY_MAX_PATH], log[SCRY_MAX_PATH];
     char socket[SCRY_MAX_PATH], link[SCRY_MAX_PATH], evidence[SCRY_MAX_PATH];
-    char glass_socket[SCRY_MAX_PATH], glass_link[SCRY_MAX_PATH], glass_log[SCRY_MAX_PATH];
+    char host_probe_socket[SCRY_MAX_PATH];
+    char host_termination_code[SCRY_HOST_CODE_CAP], host_termination_msg[SCRY_HOST_MSG_CAP];
     State state;
-    pid_t pid, glass_pid;
+    pid_t pid;
     int probe, timeout_ms;
     unsigned executing;
-    bool isolated;
+    bool isolated, glass_host_owned;
     Line line;
     uint64_t last_activity, next_id, request_id, last_action, image_rev;
     atomic_uint_fast64_t active;
@@ -120,7 +122,7 @@ typedef struct Session {
     History *history;
     Tree bound, live;
     Pointer pointer;
-    json_t *options, *hello, *exit_info, *journal, *films, *initial;
+    json_t *options, *hello, *exit_info, *journal, *films, *initial, *host_info;
     json_t *values, *reported_static, *samples;
 } Session;
 
@@ -153,7 +155,15 @@ uint8_t *decode_png(const uint8_t *bytes, size_t length, ScryFrameView *frame);
 bool write_png(const char *path, const ScryFrameView *frame);
 json_t *read_tail(const char *path);
 void reject(Action *a, const char *code, const char *format, ...) __attribute__((format(printf, 3, 4)));
-json_t *dispatch(json_t *request);
+typedef struct {
+    bool inspected;
+    ScryPeerIdentity peer;
+} Caller;
+
+extern ScryPeerIdentity daemon_self;
+extern bool daemon_self_known;
+
+json_t *dispatch(json_t *request, const Caller *caller);
 json_t *execute(Session *s, const char *cmd, json_t *args, bool record);
 bool is_mutation(const char *cmd);
 json_t *fidelity(Session *s);
@@ -161,6 +171,7 @@ void observe(Session *s, uint32_t mask);
 void reconcile_glass_fidelity(Session *s, json_t *fid);
 void set_time_source(Session *s, ScryTimeSource src);
 
+Session *session_first(void);
 Session *session_find(const char *name);
 Session *session_new(const char *name);
 void session_free(Session *s);
@@ -168,14 +179,11 @@ void session_tick(Session *busy);
 void session_shutdown(void);
 void session_prune(void);
 bool child_exited(Session *s);
-bool glass_exited(Session *s);
 bool validate_stage_backend(Action *a, json_t *options);
 bool launch_options(Action *a, json_t *options);
 bool spawn_target(Action *a);
-bool resolve_glassd(char *out);
 bool resolve_vmd(char *out);
 void terminate_target(Session *s);
-void terminate_glass(Session *s);
 bool build_target(Action *a, const char *cmd);
 void check_crash(Session *s);
 void session_stop(Session *s, State state);
@@ -184,6 +192,9 @@ void lifecycle(Action *a);
 json_t *session_status(Session *s);
 
 bool probe_hello(Action *a, int listener);
+bool accept_hello(Action *a, json_t *frame);
+bool async_frame(Session *s, json_t *frame);
+void probe_lost(Session *s);
 json_t *probe_call(Action *a, const char *op, json_t *params);
 json_t *probe_call_timeout(Action *a, const char *op, json_t *params, int timeout_ms);
 json_t *probe_optional(Action *a, const char *op, json_t *params);
@@ -230,6 +241,22 @@ void image_release(Image *image);
 bool image_load(Action *a, Image *image, const char *path, json_t *frame);
 json_t *snapshot_frame(Action *a, Image *image, const char *tag);
 bool evidence_path(Session *s, char *out, size_t size, const char *tag, const char *suffix);
+
+bool glass_caller_trusted(Action *a);
+bool glass_scope(Session *s, const char *cmd, json_t *args);
+const char *request_auth_token(void);
+bool request_has_auth_token(void);
+
+bool host_glass_options(json_t *options);
+const char *host_attach_mode(json_t *options);
+const char *host_sandbox_mode(json_t *options);
+bool host_prelaunch(Action *a, json_t *options, int *fd_out, Line *line_out, json_t **ready_out);
+bool host_begin_reload(Action *a, json_t *options, json_t **ready_out);
+void host_adopt(Session *s, int fd, Line *line, json_t *ready, json_t *options);
+bool host_attach(Action *a);
+void host_frame(Session *s, json_t *frame);
+const char *host_stop_code(Session *s);
+json_t *host_sandbox_json(Session *s);
 
 json_t *journal_step(Action *a);
 void journal_finish(Action *a, json_t *step, bool record);

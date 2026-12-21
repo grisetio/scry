@@ -2,6 +2,59 @@
 
 #include <stdarg.h>
 
+static struct {
+    const Caller *caller;
+    char token[SCRY_HOST_TOKEN_CAP];
+    bool has_token;
+    bool bad_token;
+} current;
+
+const char *request_auth_token(void) {
+    return current.has_token ? current.token : NULL;
+}
+
+bool request_has_auth_token(void) {
+    return current.has_token;
+}
+
+static bool session_host_active(Session *s) {
+    return s && s->glass_host_owned && s->state == RUNNING;
+}
+
+bool glass_scope(Session *s, const char *cmd, json_t *args) {
+    if (current.has_token || eq(str(args, "stage", NULL), "glass") || session_host_active(s)) return true;
+    if (eq(cmd, "shutdown") || (eq(cmd, "close") && flag(args, "all"))) {
+        for (Session *entry = session_first(); entry; entry = entry->next) {
+            if (session_host_active(entry)) return true;
+        }
+    }
+    return false;
+}
+
+bool glass_caller_trusted(Action *a) {
+    const Caller *caller = current.caller;
+    char reason[SCRY_HOST_MSG_CAP] = "";
+    if (!caller || !caller->inspected || !daemon_self_known) {
+        reject(a, SCRY_GLASS_ERR_HOST_CALLER_UNTRUSTED,
+               "scryd cannot inspect the connecting CLI (LOCAL_PEERTOKEN unavailable); Glass commands are refused");
+        return false;
+    }
+    if (!scry_peer_same_session(&caller->peer, &daemon_self, reason, sizeof(reason))) {
+        reject(a, SCRY_GLASS_ERR_HOST_CALLER_UNTRUSTED, "Glass command refused: %s", reason);
+        return false;
+    }
+    if (daemon_self.is_adhoc) return true;
+    char prefix[SCRY_MAX_ID], expected[SCRY_MAX_ID + 8];
+    if (!scry_bundle_prefix(&daemon_self, "scryd", prefix, sizeof(prefix)) ||
+        snprintf(expected, sizeof(expected), "%s.scry", prefix) >= (int)sizeof(expected) ||
+        !scry_peer_matches_signed(&caller->peer, expected, daemon_self.team_id, reason, sizeof(reason))) {
+        reject(a, SCRY_GLASS_ERR_HOST_CALLER_UNTRUSTED, "Glass command refused for %s: %s", caller->peer.path,
+               reason[0] ? reason : "CLI identity does not match");
+        return false;
+    }
+    return true;
+}
+
 void reject(Action *a, const char *code, const char *format, ...) {
     if (a->error) return;
     char message[SCRY_MAX_PATH];
@@ -90,6 +143,7 @@ json_t *fidelity(Session *s) {
                                     "gap", seen ? "" : gap));
     }
     PUT(ledger, "claims", claims);
+    if (s->host_info) PUT(ledger, "sandbox", host_sandbox_json(s));
     return ledger;
 }
 
@@ -126,8 +180,11 @@ static void route(Action *a, json_t *step) {
     else if (history_read(cmd) && (s->options || eq(cmd, "verdict"))) history_command(a);
     else if (eq(cmd, "keep") && s->initial) journal_command(a);
     else if (s->state != RUNNING) {
-        const char *reason = s->state == CRASHED ? "TARGET_CRASH" : s->state == REAPED ? "SESSION_REAPED" : "NO_SESSION";
-        reject(a, reason, "Session %s is not running", s->name);
+        const char *host_code = s->state == CRASHED ? host_stop_code(s) : NULL;
+        const char *reason = host_code ? host_code : s->state == CRASHED ? "TARGET_CRASH" :
+                             s->state == REAPED ? "SESSION_REAPED" : "NO_SESSION";
+        if (host_code) reject(a, host_code, "Session %s stopped: %s", s->name, s->host_termination_msg);
+        else reject(a, reason, "Session %s is not running", s->name);
     } else if (eq(cmd, "redo") || eq(cmd, "hunt") || eq(cmd, "repro")) journal_command(a);
     else if (eq(cmd, "see")) see(a);
     else if (eq(cmd, "world.show") || (step && strchr(cmd, '.'))) world_step(a, step);
@@ -145,13 +202,22 @@ json_t *execute(Session *s, const char *cmd, json_t *args, bool record) {
     s->executing++;
     uint64_t parent = s->active;
     s->active = a.id;
-    json_t *step = is_mutation(cmd) && s->state == RUNNING ? journal_step(&a) : NULL;
+    bool guarded = false;
+    if (current.bad_token) {
+        reject(&a, "INVALID_ARGUMENT", "auth_token must be a printable token without quotes, spaces or control characters");
+        guarded = true;
+    } else guarded = glass_scope(s, cmd, args) && !glass_caller_trusted(&a);
+    json_t *step = !guarded && is_mutation(cmd) && s->state == RUNNING ? journal_step(&a) : NULL;
     if (step) s->last_action = a.id;
-    route(&a, step);
+    if (!guarded) route(&a, step);
     if (s->state == RUNNING) {
         probe_drain(s);
         check_crash(s);
-        if (s->state == CRASHED) reject(&a, "TARGET_CRASH", "Target exited during %s", cmd);
+        if (s->state == CRASHED) {
+            const char *code = host_stop_code(s);
+            if (code) reject(&a, code, "%s", s->host_termination_msg);
+            else reject(&a, "TARGET_CRASH", "Target exited during %s", cmd);
+        }
         if (s->world && (step || eq(cmd, "world.show") || eq(cmd, "see") || eq(cmd, "verdict") ||
                          eq(cmd, "status") || eq(cmd, "look"))) cached_observations(&a);
     }
@@ -177,9 +243,31 @@ json_t *execute(Session *s, const char *cmd, json_t *args, bool record) {
                      "error", a.error ? a.error : json_null(), "result", result);
 }
 
-json_t *dispatch(json_t *request) {
+static bool take_token(json_t *args) {
+    json_t *value = GET(args, "auth_token");
+    if (!value) return true;
+    const char *text = json_string_value(value);
+    bool ok = text && scry_secret_valid(text) && strlen(text) < sizeof(current.token);
+    if (ok) {
+        memcpy(current.token, text, strlen(text) + 1);
+        current.has_token = true;
+    }
+    scry_secret_zero_json(args, "auth_token");
+    return ok;
+}
+
+static void drop_token(void) {
+    scry_secret_zero(current.token, sizeof(current.token));
+    current.has_token = false;
+    current.bad_token = false;
+}
+
+json_t *dispatch(json_t *request, const Caller *caller) {
     const char *name = str(request, "session", SCRY_DEFAULT_SESSION_NAME);
     json_t *args = GET(request, "args");
+    drop_token();
+    current.caller = caller;
+    current.bad_token = json_is_object(args) && !take_token(args);
     bool valid = integer(request, "v", 0) == SCRY_IPC_VERSION &&
                  json_is_integer(GET(request, "id")) && *name && strlen(name) <= SCRY_MAX_PATH &&
                  *str(request, "cmd", "") && json_string_length(GET(request, "cmd")) < 64 &&
@@ -195,6 +283,8 @@ json_t *dispatch(json_t *request) {
     json_t *reply = execute(s, cmd, args ? args : empty, true);
     PUT(reply, "id", json_integer(integer(request, "id", 0)));
     json_decref(empty);
+    drop_token();
+    current.caller = NULL;
     if (s != session_find(name)) session_free(s);
     session_prune();
     return reply;
