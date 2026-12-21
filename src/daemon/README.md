@@ -1,0 +1,92 @@
+# The worktree daemon (`scryd`)
+
+`scryd` owns the target processes, per-session worlds, evidence and journals. The CLI has no copy of that state. The daemon uses C11, POSIX threads and Jansson. It neither links AppKit nor contacts WindowServer.
+
+## CLI socket: scry-ipc v1
+
+The CLI opens an AF_UNIX stream for one request and one reply. Each line is a UTF-8 JSON object followed by a newline. The limit is 4 MiB excluding the newline. Duplicate keys, malformed envelopes and invalid versions are rejected. The client supplies an integer correlation ID, a command, an optional session (default `default`) and an argument object.
+
+```json
+{"v":1,"id":27,"session":"editor","cmd":"click","args":{"ref":"@e1","film":true}}
+```
+
+The reply echoes `v` and `id`. It includes `ok`, `error` (null or a `{code,message}` object), and `result`, even on refusal. The result contains `cmd`, `session`, `action_id`, `generation`, `duration_us`, `summary`, `deltas`, `findings`, `fidelity` and verb-specific `data`. An accepted action can still have FAIL findings. The CLI treats either a refusal or a FAIL finding as unsuccessful. Oversize replies return `RECEIPT_TOO_LARGE`, not a truncated success. A mutation may already have run, so inspect status and history before repeating it.
+
+`do` takes `commands:[{cmd,args},…]` and optional `continue_on_error`. Each entry uses the same interpreter as a single command, with its own receipt. A failure remains visible on the enclosing receipt even when execution continues. Nested batches are not allowed.
+
+## Ownership and lifecycle
+
+`--state-dir` overrides `SCRY_STATE_DIR`, then the default is `.run/scry` under the nearest worktree. The daemon locks `scryd.pid` and serves `scryd.sock` unless `--socket` or `SCRY_SOCKET` overrides it. The shared resolver returns a short socket and a convenience link for deep paths. The daemon creates that link, refuses to replace active sockets or unrelated files, and cleans up the paths returned by the resolver.
+
+An open validates the executable, optional probe library and launch options. The daemon creates `sessions/<safe-name>/home-XXXXXX`, starts a dedicated world, and listens for the probe **before** spawning the target. The target receives:
+
+- `HOME` and `CFFIXED_USER_HOME` pointing to the new home, and `SCRY_PROBE_SOCKET` pointing to its own listener.
+- `SCRY_WORLD_MAP`, a flat map of logical addresses to bound Unix sockets or ephemeral loopback HTTP origins. With no configured endpoints the logical defaults are `/scry/world.sock` and `http://127.0.0.1:0`.
+- `SCRY_SANDBOX_MODE` (`deny-default` or `observe`), `SCRY_STAGE`, `SCRY_HOST` and, only for a configured library, `DYLD_INSERT_LIBRARIES`. The probe, not the home override, enforces the effect sandbox. Launch only trusted programs and checks.
+
+The target's output goes to `target.log`. A missing library fails before spawn. The hello deadline defaults to 5 seconds. An invalid hello, early exit or timeout closes the probe, terminates the child if necessary (TERM, 200 ms grace, KILL), reaps it with `waitpid`, stops the world and removes the private home. Unexpected exits retain signal, exit status, log tail and a crash finding. A failed reload build leaves the original target running. A successful reload creates a fresh home. Without `--replay` it starts a new journal from the current frozen world.
+
+The server checks idle sessions about every 100 ms and services other sessions while awaiting probe replies. The default lease is 30 minutes. Override it with `SCRY_SESSION_TTL_MS`, `--ttl-ms` or an open's `ttl_ms`. In-flight commands are protected from expiry. Ping does not renew the lease. A reaped or crashed session retains diagnostic metadata until close or reopen. A fresh open clears old findings. Close, shutdown, SIGINT and SIGTERM clean up owned children, worlds, homes and sockets. Logs, explicitly saved evidence and checks are not part of the disposable home. Live history and unpromoted journals are memory-only.
+
+## Target socket: scry-probe v1
+
+The probe makes a persistent connection. The first object identifies the child PID and backend. Here is a hello, followed by one daemon request and its probe reply:
+
+```json
+{"v":1,"type":"hello","protocol":"scry-probe","pid":4321,"bundle_id":"example.editor","stage":"layout","host":"local","backing_scale":2,"nominal_hz":60,"capabilities":1055}
+{"v":1,"id":8,"op":"see","action_id":16,"params":{}}
+{"v":1,"type":"reply","id":8,"action_id":16,"ok":true,"error":null,"data":{"generation":3,"image_rev":7,"backing_scale":2,"elements":[{"ref":"@e1","role":"AXButton","title":"Stop","identifier":"stop","owning_ivar":"stopButton","frame":{"x":10,"y":20,"w":80,"h":24},"visible":true,"enabled":true}]}}
+```
+
+One action can issue several operations. The request ID correlates each reply, not the CLI request or action ID. Reply `type` can be omitted. An echoed `action_id` must match. Invalid correlation or a timeout invalidates the connection. A negative reply carries `error:{code,message}` rather than usable data.
+
+While idle or waiting, the daemon accepts unsolicited v1 frames:
+
+- `type:event` carries `event:{kind,target_id,detail,source_loc,monotonic_ns,virtual_ns,parent_seq,duration_us}`.
+- `type:finding` carries `finding:{code,severity,summary,target_id,source_loc,…}`.
+- `type:observation` carries top-level `key` and `value`. These update the world's cache, never its ground truth. Differences appear in `data.stale_diffs` and semantic deltas.
+
+Events and findings use the frame's `action_id` or the active action. World callbacks append events under the same ring lock and sample atomic action and generation IDs. The daemon assigns monotonically increasing sequence numbers, retains 4,096 events and 512 findings per session, and reports evictions. `why` and `trace` default to the last mutation, not the last read. A trace duration sum is not a measurement of wall time for overlapping events.
+
+## Addressing and checks
+
+The initial tree and explicit `see` calls bind aliases. Internal refreshes update a separate live tree. A new generation can keep the same meaning. A changed role, title, identifier, owning ivar or locator cannot. The daemon rechecks both drag endpoints and refuses stale input before sending the operation. Coordinates are in points. A supplied revision or backing scale must match the refreshed tree. Recorded points retain the revision and scale they used.
+
+`down` records the acknowledged coordinates and original identity. The probe must acknowledge immediately after dispatch rather than wait for tracking to finish. `up --same-position` requires an active down and sends the stored point without retargeting. The post-release tree can produce a `TARGET_MOVED_RACE` warning without suppressing the release.
+
+`keep` (CLI alias `promote`) writes sorted, versioned JSON via a temporary file and rename. The default path is `tests/<name>.scry`. A check includes `format:"scry-check"`, `v:1`, `name`, `baseline_stage`, `binary`, `argv`, `initial_world` and ordered `steps`. The initial snapshot predates mutations. World and clock edits, including once-only rules, remain ordered steps. Presets retain their snapshot. Pure reads and transient action IDs do not enter the file. For example:
+
+```json
+{"cmd":"drag","locator":"role=AXButton;id=src;title=Source","to_locator":"role=AXButton;id=dst;title=Dest","args":{"cancel":false},"expect":{"ok":true,"max_severity":"info","deltas":[{"locator":"role=AXButton;id=dst;title=Dest","field":"value","after":"dropped"}],"finding_codes":[]}}
+```
+
+`redo` repeats the last mutation. Reload with replay and stage changes replay the existing journal without appending duplicates. `verify` launches a separate target and world for each check, imports the baseline and resolves each locator against the current tree. Missing or ambiguous locators are refused. Outcome comparisons preserve duplicate deltas and finding codes but ignore their arrival order. A mismatch fails the check. With a different stage it also emits `SCRY_DEFECT_STAGE_DIVERGENCE`. A probe reporting a different backend than requested is not a successful stage switch. Matching a baseline that reproduces a FAIL finding still fails verification.
+
+`repro` replays the journal through the finding's action. `hunt` repeats that prefix with one applicable variation per axis: rule delay, clock step, resize width, scroll momentum, keyboard activation or drag cancellation. This is bounded variation, not exhaustive schedule exploration. Missing witnesses and unsupported axes are errors.
+
+## Pixels and fidelity
+
+`look` returns `data.frame` with absolute `path`, `format`, `width`, `height`, `stride_bytes`, `backing_scale`, `image_rev`, `capture_ns` and `display_time_ns`. No pixels travel inline. The built-in reader handles RGBA8 and non-interlaced 8-bit grayscale, RGB and alpha PNGs, not indexed or higher-depth PNGs. The file and decoded RGBA limits are 128 MiB each. Unsupported or corrupt frames fail. The daemon copies captured artifacts before the probe can reuse the path. Zoom uses integer replication. Film compares two native checkpoints and reports identical runs, not continuous scanout or proof about intervening frames.
+
+The built-in diff reports exact changed RGBA pixels only. Perceptual and motion metrics require the core hooks. Matrix variants require the probe to echo the requested `matrix:{axis,preset}` in its look reply. The default sweep checks a visual frame and visible button labels. Additional axes require a `metrics` reply with the matching `axis` and `checked:true`. A missing acknowledgement or exhausted budget is an explicit coverage gap.
+
+Each receipt includes the stage, host, input, capture, time source, scale, nominal refresh rate, a stamp, verified and unverified masks and names, and per-claim evidence or gaps. A capability must be both advertised and observed. A probe advertising a stage simulator cannot prove HID routing, composited glass, backdrop, system popovers, status bar behavior or 120 Hz scanout. A verdict applies only to the observed capabilities. Lost finding history prevents a clean PASS.
+
+## Module Layout
+
+- `ipc_common.c`: Shared zero-dependency C11 implementation of `include/scry/ipc.h` (`libscry_ipc.a`), linked by both `scryd` and `scry`. Provides Darwin-safe `< 104`-byte Unix socket resolution/cleanup, `MSG_PEEK`-bounded NDJSON line framing (`SCRY_MAX_LINE_BYTES` = 4 MiB), Fidelity Ledger formatters, semantic locator builders, and built-in standalone `ScryOracleHooks`.
+- `daemon.h`, `main.c`: Worktree-scoped `scryd` server loop (`poll()`), PID file management, graceful `SIGINT`/`SIGTERM` and `shutdown` cleanup, and periodic TTL reaping + crash polling ticks.
+- `session.c`, `process.c`: Multi-session lifecycle (`open`, `reload`, `stage`, `status`, `close`), isolated `mkdtemp` `CFFIXED_USER_HOME` creation/removal, child spawning with `SCRY_PROBE_SOCKET`, `SCRY_WORLD_MAP`, `SCRY_SANDBOX_MODE`, `CFFIXED_USER_HOME`, and optional `DYLD_INSERT_LIBRARIES`, bounded probe handshake with fail-closed termination/reaping, and crash/signal capture (`waitpid` status + signal name + `target.log` tail).
+- `probe_client.c`: `scry-probe` v1 client over `SCRY_PROBE_SOCKET` supporting all 16 probe ops (`ping`, `see`, `look`, `click`, `down`, `up`, `hover`, `press`, `type`, `drag`, `scroll`, `resize`, `modal`, `clock`, `metrics`, `quit`) and draining unsolicited async `event`, `finding`, and `observation` frames correlated by `action_id` and `generation`.
+- `addressing.c`: Hybrid addressing engine binding `@eN` to `(session, gen, semantic_locator, role, title, identifier, owning_ivar, frame_pt)` and `--at X,Y` to `(image_rev, backing_scale)`. Refuses stale-meaning actions before dispatch (`STALE @e1 · expected Stop, now Start`, `SCRY_DEFECT_STALE_TARGET`, `ok: false`) while preserving `down` coordinates for intentional `up --same-position` race reproduction (`SCRY_DEFECT_TARGET_MOVED_RACE`).
+- `journal.c`: Replayable session journal, `keep` / `promote` `.scry` check generation (stripping pure reads, exporting `initial_world`, preserving ordered `world.*`/`clock.*` steps, rewriting all `@eN` references including `drag --to` and expected deltas into stable semantic locators), `verify` replay through the exact same verb interpreter, `redo`, `hunt`, `repro`, and cross-stage `SCRY_DEFECT_STAGE_DIVERGENCE` detection.
+- `history.c`: Action-scoped bounded ring buffers (`ScryEvent` cap 4096, `ScryFinding` cap 512), `why`, `trace` category filtering (`ipc`, `layout`, `ca`, `stalls`, `world`), and `ScryOracleHooks` invocation.
+- `world_commands.c`: Bridges `world.*` and `clock.*` verbs into `ScryWorld` (`src/world/world.h`), mirrors clock commands to the attached probe, and propagates `truth_vs_cache` discrepancies into receipt deltas and `data.stale_diffs`.
+- `perceive.c`, `artifact.c`, `png.c`: Out-of-band frame capture metadata (`look`, `film`, `zoom`, `diff`, `matrix`, `measure`, `sweep`) and minimal RGBA/PNG file decoding so native pixels stay out of the 4 MiB NDJSON stream.
+- `dispatch.c`: `scry-ipc` v1 envelope routing, `do` batch execution, and honest Fidelity Ledger calculation (capabilities are marked `verified` only when actually observed in the running session, never merely advertised).
+
+## Wave 2 Integration Notes
+
+- **Slice 1 (`libscry_core.a`):** Link `libscry_core.a` into `scryd` and register its `ScryOracleHooks` implementation via `scry_oracle_register_hooks()` at startup. `scryd` invokes `analyze_action`, `analyze_frame`, `diff_frames`, and `compose_evidence` through `scry_oracle_get_hooks()` without refactoring daemon internals.
+- **Slice 2 (`libscry_probe.dylib` / `libscry_probe.a`):** Connect to `SCRY_PROBE_SOCKET`, emit `{"v":1,"type":"hello",...}`, handle the 16 `op` values in `include/scry/ipc.h`, acknowledge `down` immediately without blocking on `NSEventTrackingRunLoopMode`, and write native `look` captures to files returning metadata paths.
+- **Slice 6 (`scry-glassd` / `scry-vmd`):** Connect the driver at the session launch and probe transport boundary. Require backend evidence for each physical input or capture claim before enabling its ledger bit. Today a new glass launch returns `STAGE_UNAVAILABLE`. A connected probe can explicitly advertise `stage_switch:true` or `stages:["layout","glass"]` for replay tests. A simulator can demonstrate `SCRY_DEFECT_STAGE_DIVERGENCE`, not physical display fidelity.
