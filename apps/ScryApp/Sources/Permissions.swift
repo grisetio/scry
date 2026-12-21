@@ -45,12 +45,14 @@ enum Preview: String, CaseIterable {
     case denied = "all-denied"
     case partial
     case granted = "all-granted"
+    case pending = "consent-pending"
+    case active = "session-active"
 
     var grants: Set<Permission> {
         switch self {
         case .denied: []
         case .partial: [.accessibility, .postEvent]
-        case .granted: Set(Permission.allCases)
+        case .granted, .pending, .active: Set(Permission.allCases)
         }
     }
 }

@@ -1,6 +1,8 @@
 import Foundation
 
+#if !HOST_TEST
 @main
+#endif
 struct Tests {
     static let vm = """
     {"protocol":"scry-vm","version":1,"ready_cold_boot":true,"ready_warm_restore":false,
@@ -107,6 +109,117 @@ struct Tests {
                   "missing helper")
     }
 
+    final class Clock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 10
+
+        func read() -> UInt64 { lock.withLock { value } }
+        func set(_ now: UInt64) { lock.withLock { value = now } }
+    }
+
+    static func rejects(_ expected: HostFailure, _ description: String, _ operation: () throws -> Void) throws {
+        do {
+            try operation()
+            throw CheckFailure("Accepted \(description)")
+        } catch let failure as HostFailure {
+            try check(failure.code == expected.code, "\(description): \(failure.code)")
+        }
+    }
+
+    static func authorization() throws {
+        let clock = Clock()
+        let store = AuthStore(clock: clock.read)
+        let scope = SelfCheck.scope
+        let first = try SelfCheck.approve(store, kind: .timed)
+        let second = try SelfCheck.approve(store, kind: .once)
+        try check(first.grant.grantId != second.grant.grantId && first.token != second.token, "independent credentials")
+        try check(first.grant.request.requesterPath == "/tools/scry" && first.grant.request.requester.signingId == "io.griset.scry.scry"
+                  && first.grant.scope.authorizedDaemon == SelfCheck.daemon, "CLI requester and daemon are distinct")
+        try check(first.grant.createdNs == 10 && first.grant.expiresNs == 1_000_000_010, "monotonic grant deadline")
+        try check(store.snapshot().grants.allSatisfy { $0.state == .approved }, "control disconnect leaves approved grants")
+        for token in ["", "invalid", String(repeating: "0", count: 64), String(first.token.dropLast())] {
+            try rejects(.required, "invalid token without reprompt") { _ = try store.authorized(token: token, scope: scope) }
+        }
+        try check(store.snapshot().pending.isEmpty, "no implicit consent")
+        func changed(daemon: Principal = SelfCheck.daemon, name: String = "Example", target: String = "/example",
+                     mode: AttachMode = .greybox, sandbox: SandboxMode = .denyDefault) -> GrantScope {
+            GrantScope(authorizedDaemon: daemon, sessionName: name, targetBinary: target, attachMode: mode, sandboxMode: sandbox)
+        }
+        let mismatches = [changed(daemon: first.grant.request.requester),
+                          changed(daemon: Principal(signingId: SelfCheck.daemon.signingId, teamId: "OTHER")),
+                          changed(name: "Other"), changed(target: "/other"), changed(mode: .blackbox), changed(sandbox: .observe)]
+        for bad in mismatches {
+            try rejects(.scope, "token scope") { _ = try store.authorized(token: first.token, scope: bad) }
+        }
+        let id = first.grant.id
+        try store.claim(id, scope: scope)
+        try rejects(.busy, "single active session") { try store.claim(second.grant.id, scope: scope) }
+        try check(try store.validateActive(id, scope: scope, reload: true) == first.grant.expiresNs, "timed reload preserves expiry")
+        for bad in mismatches {
+            try rejects(.scope, "reload scope") { _ = try store.validateActive(id, scope: bad, reload: true) }
+        }
+        let target = TargetIdentity(pid: 32, startSec: 123, startUsec: 7)
+        try store.bind(target, to: id)
+        try check(store.snapshot().active?.binding == target, "PID and start time bound")
+        try store.bind(nil, to: id)
+        try check(store.snapshot().active?.binding == nil, "reload clears old process")
+        store.finish(id)
+        try check(try store.authorized(token: first.token, scope: scope).state == .approved, "timed session disconnect")
+        try store.claim(second.grant.id, scope: scope)
+        try rejects(.required, "once reload") { _ = try store.validateActive(second.grant.id, scope: scope, reload: true) }
+        store.finish(second.grant.id)
+        try rejects(.required, "once reuse") { _ = try store.authorized(token: second.token, scope: scope) }
+        try store.claim(id, scope: scope)
+        let revoked = store.revoke(id)
+        try check(revoked.count == 1 && revoked.active == id, "active revoke signals cancellation")
+        try rejects(.revoked, "revoked reload") { _ = try store.validateActive(id, scope: scope, reload: true) }
+        store.finish(id)
+        try rejects(.revoked, "revoked token") { _ = try store.authorized(token: first.token, scope: scope) }
+        let third = try SelfCheck.approve(store, kind: .timed)
+        try store.claim(third.grant.id, scope: scope)
+        clock.set(third.grant.expiresNs)
+        try rejects(.expired, "expiry boundary") { _ = try store.validateActive(third.grant.id, scope: scope, reload: true) }
+        store.finish(third.grant.id)
+        try rejects(.expired, "expired token") { _ = try store.authorized(token: third.token, scope: scope) }
+        try check(store.snapshot().grants.isEmpty, "no unusable grants listed")
+        let denied = SelfCheck.request(.once)
+        try store.enqueue(denied) { _ in }
+        store.decide(denied.id, kind: .timed)
+        try check(store.snapshot().grants.isEmpty, "once request cannot silently escalate")
+        let pending = SelfCheck.request(.timed)
+        try store.enqueue(pending) { _ in }
+        clock.set(pending.deadlineNs)
+        store.decide(pending.id, kind: .timed)
+        try check(store.snapshot().grants.isEmpty, "late approval ignored")
+        let restarted = AuthStore(clock: clock.read)
+        try rejects(.required, "restart forgets grants") { _ = try restarted.authorized(token: first.token, scope: scope) }
+    }
+
+    static func readiness() throws {
+        let all = Set(Permission.allCases)
+        let denied = HostReadiness.preview([])
+        try check(!denied.permissionsReady && denied.available && denied.blockers.count == 4, "permissions independent of availability")
+        let idle = HostReadiness.preview(all)
+        try check(idle.permissionsReady && idle.available && idle.screenLock == "unknown" && idle.gaps.count == 1,
+                  "missing lock key is an explicit gap")
+        try check(idle.gui["lock_state_verified"] as? Bool == false && idle.lease.json["tap_demonstrated"] as? Bool == false
+                  && HostReadiness.fidelity["verified"] as? [String] == [], "preflight does not prove a tap or live capabilities")
+        var signals = idle.signals
+        signals.screen_locked = 1
+        let locked = HostReadiness(signals)
+        try check(locked.permissionsReady && !locked.available && locked.screenLock == "locked"
+                  && locked.blockers.first?.failure.code == "HOST_SESSION_LOCKED", "locked screen is unavailable")
+        signals.screen_locked = 0
+        signals.display_asleep = true
+        try check(HostReadiness(signals).blockers.first?.failure.code == "HOST_DISPLAY_UNAVAILABLE", "sleep blocks sessions")
+        signals.display_asleep = false
+        signals.on_console = false
+        try check(!HostReadiness(signals).available, "off-console blocks sessions")
+        try check(!HostReadiness(idle.signals, compatible: false).available, "protocol mismatch")
+        try check(!HostReadiness(idle.signals, rejection: .untrusted).available, "untrusted caller")
+        try check(!HostReadiness.preview(all, active: true).available, "busy host lease")
+    }
+
     static func installation() throws {
         let files = FileManager.default
         let directory = scratch.appendingPathComponent("Scry user's $tools")
@@ -169,15 +282,14 @@ struct Tests {
         let report = try run(app, ["--self-check"])
         try check(String(decoding: report, as: UTF8.self).contains("passed"), "executable self-check")
         for invalid in [["--preview-state"], ["--preview-state", "unknown"],
-                        ["--preview-state", "all-granted", "--list-permissions"]] {
+                        ["--preview-state", "all-granted", "--list-permissions"],
+                        ["--preview-state", "partial", "--background"], ["--preview-state", "all-denied", "--takeover"],
+                        ["--dev-allow-adhoc-peer-dir"], ["--background", "--background"]] {
             let rejection = try run(app, invalid, accepting: [2])
             try check(String(decoding: rejection, as: UTF8.self).hasPrefix("usage:"), "reject \(invalid)")
         }
-        let tcc = try run(app, ["--list-permissions"])
-        let values = try JSONDecoder().decode([String: Bool].self, from: tcc)
-        try check(values["probed"] == true && Set(values.keys) == Set(Permission.allCases.map(\.rawValue) + ["probed"]),
-                  "complete boolean preflight report")
-        if verbose { print(String(decoding: tcc, as: UTF8.self)) }
+        let version = try run(app, ["--version"])
+        try check(String(decoding: version, as: UTF8.self) == SCRY_APP_VERSION + "\n", "app version")
         _ = try run(URL(fileURLWithPath: "/usr/bin/codesign"), ["--verify", "--strict", app.path])
         let load = try run(URL(fileURLWithPath: "/usr/bin/otool"), ["-l", app.path])
         try check(String(decoding: load, as: UTF8.self).contains("minos 15.0\n"), "macOS 15.0 deployment target")
@@ -197,6 +309,11 @@ struct Tests {
     }
 
     static func liveDoctors() throws {
+        let tcc = try run(app, ["--list-permissions"])
+        let values = try JSONDecoder().decode([String: Bool].self, from: tcc)
+        try check(values["probed"] == true && Set(values.keys) == Set(Permission.allCases.map(\.rawValue) + ["probed"]),
+                  "complete boolean preflight report")
+        if verbose { print(String(decoding: tcc, as: UTF8.self)) }
         let repo = build.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let doctor = ["--doctor", "--json"]
         let vm = try run(repo.appendingPathComponent("src/vm/build/scry-vmd"),
@@ -232,15 +349,197 @@ struct Tests {
             defer { try? FileManager.default.removeItem(at: scratch) }
             try SelfCheck.run()
             try permissions()
+            try authorization()
+            try readiness()
             try doctors()
             try installation()
             try contrast()
             try artifacts()
             if args.contains("--doctors") { try liveDoctors() }
-            print("app: passed model, doctor, CLI, palette, signing, deployment and icon checks")
+            print("app: passed model, authorization, readiness, doctor, CLI, palette, signing, deployment and icon checks")
         } catch {
             FileHandle.standardError.write(Data("app: FAIL: \(error)\n".utf8))
             exit(1)
         }
     }
 }
+
+#if HOST_TEST
+@main
+struct HostTests {
+    struct Client {
+        let file: FileHandle
+        let channel: HostChannel
+
+        init(_ path: String) throws {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw CheckFailure("socket") }
+            file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            channel = HostChannel(fd)
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+            let rc = withUnsafePointer(to: &address) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard rc == 0 else { throw CheckFailure("connect: \(String(cString: strerror(errno)))") }
+        }
+
+        func send(_ op: String, _ extra: JSONObject = [:], id: Int = 1) throws {
+            var params: JSONObject = ["client_version": SCRY_APP_VERSION, "protocol_version": 1, "client_role": "daemon"]
+            params.merge(extra) { _, rhs in rhs }
+            try channel.send(["v": 1, "op": op, "params": params, "id": id])
+        }
+
+        func receive(error expected: String? = nil, id: Int = 1) throws -> JSONObject {
+            var bytes = Data()
+            while bytes.last != 10 {
+                var ready = pollfd(fd: channel.fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&ready, 1, 5000) > 0 else { throw CheckFailure("Host did not reply") }
+                var buffer = [UInt8](repeating: 0, count: 8192)
+                let count = recv(channel.fd, &buffer, buffer.count, 0)
+                guard count > 0 else { throw CheckFailure("Host disconnected") }
+                bytes.append(buffer, count: count)
+            }
+            guard let reply = try JSONSerialization.jsonObject(with: bytes) as? JSONObject,
+                  reply["v"] as? Int == 1, reply["id"] as? Int == id,
+                  reply["ok"] as? Bool == (expected == nil) else { throw CheckFailure("Host response envelope") }
+            if let expected {
+                let error = reply["error"] as? JSONObject
+                try Tests.check(error?["code"] as? String == expected && reply["data"] is NSNull, expected)
+                return [:]
+            }
+            guard let data = reply["data"] as? JSONObject else { throw CheckFailure("No host response data") }
+            return data
+        }
+    }
+
+    @MainActor static func run() async throws {
+        let root = "/tmp/scry-host-\(UUID().uuidString)"
+        guard mkdir(root, 0o700) == 0 else { throw CheckFailure("Creating isolated socket directory") }
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let socket = root + "/glass-host.sock"
+        guard setenv(SCRY_ENV_GLASS_HOST_SOCKET, socket, 1) == 0 else { throw CheckFailure("Setting test socket") }
+        let cli = Tests.scratch.appendingPathComponent("scry")
+        try FileManager.default.createDirectory(at: Tests.scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: Tests.scratch) }
+        let repo = Tests.build.appendingPathComponent("../../../..").standardizedFileURL
+        try FileManager.default.copyItem(at: repo.appendingPathComponent("build/scry"), to: cli)
+        func command(_ args: String...) throws -> JSONObject {
+            let process = Process()
+            process.environment = ["HOME": root, SCRY_ENV_GLASS_HOST_SOCKET: socket, SCRY_ENV_APP_BUNDLE: "",
+                                   SCRY_ENV_DISABLE_DEFAULT_APP_DISCOVERY: "1"]
+            process.executableURL = cli
+            process.arguments = ["--json", "host"] + args
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let output = try pipe.fileHandleForReading.readToEnd() ?? Data()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0, let reply = try JSONSerialization.jsonObject(with: output) as? JSONObject,
+                  reply["ok"] as? Bool == true, let result = reply["result"] as? JSONObject,
+                  let data = result["data"] as? JSONObject else {
+                throw CheckFailure("scry host \(args): \(String(decoding: output, as: UTF8.self))")
+            }
+            return data
+        }
+        let app = try GlassHostService(identity: HostIdentity(devDirectory: nil))
+        app.start()
+        if let issue = app.issue { throw issue }
+        var original = stat()
+        var file = stat()
+        try Tests.check(lstat(socket, &original) == 0 && original.st_mode & 0o777 == 0o600, "private host socket")
+        try Tests.check(lstat(root + "/glass-host.json", &file) == 0 && file.st_mode & 0o777 == 0o600, "private metadata")
+        let metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: root + "/glass-host.json"))) as? JSONObject
+        try Tests.check(metadata?["socket_path"] as? String == socket && metadata?["pid"] as? Int32 == getpid(), "owner metadata")
+        let owner = try GlassHostService(identity: HostIdentity(devDirectory: Tests.build.path))
+        owner.start()
+        try Tests.check(owner.issue?.code == "HOST_INSTALLATION_MISMATCH" && lstat(socket, &file) == 0
+                        && file.st_ino == original.st_ino, "secondary copy cannot replace listener")
+        let first = try Client(socket)
+        try first.send("host.status")
+        let status = try first.receive()
+        let tcc = status["tcc"] as? JSONObject
+        let caller = status["caller"] as? JSONObject
+        let fidelity = status["fidelity"] as? JSONObject
+        try Tests.check(tcc?["probed"] as? Bool == true && caller?["transport_authorized"] as? Bool == false
+                        && fidelity?["verified"] as? [String] == [], "diagnostics without authorization or fidelity claims")
+        let diagnostics = try command("status")
+        try Tests.check(diagnostics["peer_trusted"] as? Bool == true && diagnostics["transport_authorized"] as? Bool == false,
+                        "CLI authenticates diagnostics-only host")
+        try first.send("auth.list", id: 2)
+        _ = try first.receive(error: "HOST_ADHOC_UNTRUSTED", id: 2)
+        await app.relinquishForRelaunch()
+        try Tests.check(lstat(socket, &file) != 0 && errno == ENOENT, "owner removes its socket")
+        owner.start(takeover: true)
+        if let issue = owner.issue { throw issue }
+        func call(_ op: String, _ params: JSONObject = [:], error: String? = nil) throws -> JSONObject {
+            let client = try Client(socket)
+            try client.send(op, params)
+            return try client.receive(error: error)
+        }
+        let dev = try call("host.status")
+        try Tests.check((dev["caller"] as? JSONObject)?["transport_authorized"] as? Bool == true, "explicit development directory")
+        _ = try call("auth.list", ["client_version": "0"], error: "HOST_VERSION_MISMATCH")
+        let target = try canonicalPath("/usr/bin/true")
+        var scope: JSONObject = ["session": "proof", "target_binary": target, "attach_mode": "blackbox",
+                                 "sandbox_mode": "none", "ttl_ms": 60_000, "caller_label": "unit test"]
+        var forbidden = scope
+        forbidden["target_binary"] = owner.identity.host.path
+        _ = try call("auth.request", forbidden, error: "HOST_TARGET_FORBIDDEN")
+        let control = try Client(socket)
+        try control.send("host.status")
+        _ = try control.receive()
+        try control.send("auth.request", scope.merging(["kind": "timed", "wait_ms": 5000]) { _, rhs in rhs }, id: 2)
+        let deadline = scry_glass_engine_now_ns() + 2_000_000_000
+        while owner.snapshot().pending.isEmpty && scry_glass_engine_now_ns() < deadline { usleep(1000) }
+        guard let pending = owner.snapshot().pending.first else { throw CheckFailure("No pending consent") }
+        let simultaneous = try call("host.status")
+        try Tests.check((simultaneous["grants"] as? JSONObject)?["pending_count"] as? Int == 1, "status during pending consent")
+        owner.decide(pending.id, kind: .timed)
+        let approval = try control.receive(id: 2)
+        guard let token = approval["auth_token"] as? String, let id = approval["grant_id"] as? String else {
+            throw CheckFailure("Missing authorization")
+        }
+        try control.file.close()
+        let listed = try command("grants")
+        let grants = listed["grants"] as? [JSONObject]
+        try Tests.check(grants?.count == 1 && grants?.first?["grant_id"] as? String == id
+                        && grants?.first?["auth_token"] == nil, "control disconnect preserves grant, list omits token")
+        scope["evidence_dir"] = root
+        scope["opt_in_host_lease"] = true
+        scope["non_interactive"] = false
+        scope["auth_token"] = NSNull()
+        _ = try call("session.open", scope, error: "HOST_AUTH_REQUIRED")
+        scope["auth_token"] = token
+        if let missing = tcc?["missing"] as? [String], !missing.isEmpty {
+            _ = try call("session.open", scope, error: "TCC_PREFLIGHT_DENIED")
+            try Tests.check(owner.snapshot().active == nil, "prelaunch refusal with missing TCC leaves host free")
+        }
+        scope["session"] = "other"
+        _ = try call("session.open", scope, error: "HOST_AUTH_SCOPE_MISMATCH")
+        let result = try command("revoke", id)
+        try Tests.check(result["revoked_count"] as? Int == 1, "revoke one grant")
+        scope["session"] = "proof"
+        _ = try call("session.open", scope, error: "HOST_AUTH_REVOKED")
+        try Tests.check(owner.snapshot().pending.isEmpty, "no reprompt on supplied token")
+        guard rename(socket, root + "/old.sock") == 0 else { throw CheckFailure("Moving test socket") }
+        try Data().write(to: URL(fileURLWithPath: socket))
+        await owner.relinquishForRelaunch()
+        try Tests.check(lstat(socket, &file) == 0 && file.st_mode & S_IFMT == S_IFREG, "teardown preserves replacement inode")
+    }
+
+    @MainActor static func main() async {
+        do {
+            try await run()
+            print("app host: ad-hoc diagnostics, ownership, consent, token scope and revocation passed; no live session exercised")
+        } catch {
+            FileHandle.standardError.write(Data("app host: FAIL: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+}
+#endif
