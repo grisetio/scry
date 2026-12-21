@@ -1,0 +1,7 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-main-thread-stall
+scry see -i
+scry click id:cal.action.primary --film
+scry trace last --filter stalls,ca
+scry why last
+scry verdict
+scry close

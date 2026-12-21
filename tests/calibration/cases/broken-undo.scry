@@ -1,0 +1,11 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-broken-undo
+scry see -i
+scry click id:cal.action.primary
+scry click id:cal.action.undo
+scry see id:cal.input.value --diff
+scry click id:cal.action.redo
+scry see id:cal.input.value --diff
+scry trace last
+scry why last
+scry verdict
+scry close

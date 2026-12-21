@@ -1,0 +1,1173 @@
+{
+  "schema_version": 1,
+  "app": "seeded-app",
+  "binary": "examples/seeded-app/build/seeded-app",
+  "build_command": "make -C examples/seeded-app",
+  "contracts_header": "include/scry/contracts.h",
+  "clean_mode": "clean",
+  "default_backing_scale": 2.0,
+  "verification_boundary": {
+    "wave1_scope": [
+      "contract_consistency",
+      "scry_case_grammar",
+      "headless_fixture_invariants",
+      "unix_world_rpc_ordering"
+    ],
+    "wave2_scope": [
+      "live_layout_stage_oracles",
+      "live_glass_stage_oracles",
+      "100pct_catch_0pct_fp_certification"
+    ]
+  },
+  "accessibility_ids": [
+    "cal.window",
+    "cal.header.title",
+    "cal.divider.hairline",
+    "cal.toolbar.mode",
+    "cal.action.primary",
+    "cal.action.secondary",
+    "cal.contrast.banner",
+    "cal.contrast.label",
+    "cal.descender.container",
+    "cal.descender.label",
+    "cal.flash.surface",
+    "cal.status.indicator",
+    "cal.status.badge",
+    "cal.status.text",
+    "cal.status.toggle",
+    "cal.input.value",
+    "cal.action.undo",
+    "cal.action.redo",
+    "cal.async.status",
+    "cal.action.async_slow",
+    "cal.action.async_fast",
+    "cal.poll.list",
+    "cal.poll.row.0",
+    "cal.poll.row.1",
+    "cal.poll.row.2",
+    "cal.action.poll",
+    "cal.action.modal",
+    "cal.swiftui.host",
+    "cal.swiftui.title",
+    "cal.swiftui.counter",
+    "cal.swiftui.status",
+    "cal.swiftui.increment",
+    "cal.swiftui.toggle"
+  ],
+  "world_protocol": {
+    "socket_env": "SCRY_CALIBRATION_WORLD_SOCKET",
+    "socket_placeholder": "{world_socket}",
+    "sun_path_max_bytes": 103,
+    "requests": [
+      {
+        "id": 1,
+        "method": "state.apply",
+        "params": {
+          "seq": 1,
+          "value": "slow-1",
+          "kind": "slow"
+        }
+      },
+      {
+        "id": 2,
+        "method": "state.apply",
+        "params": {
+          "seq": 2,
+          "value": "fast-2",
+          "kind": "fast"
+        }
+      },
+      {
+        "id": 3,
+        "method": "poll.tick",
+        "params": {
+          "tick": 1
+        }
+      }
+    ],
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "seq": 1,
+          "value": "slow-1",
+          "status": "ok"
+        }
+      },
+      {
+        "id": 2,
+        "result": {
+          "seq": 2,
+          "value": "fast-2",
+          "status": "ok"
+        }
+      },
+      {
+        "id": 3,
+        "result": {
+          "tick": 1,
+          "rows": [
+            {
+              "id": "cal.poll.row.0",
+              "label": "Row 0: tick 1",
+              "tooltip": "Row 0 telemetry"
+            },
+            {
+              "id": "cal.poll.row.1",
+              "label": "Row 1: tick 1",
+              "tooltip": "Row 1 telemetry"
+            },
+            {
+              "id": "cal.poll.row.2",
+              "label": "Row 2: tick 1",
+              "tooltip": "Row 2 telemetry"
+            }
+          ]
+        }
+      }
+    ],
+    "held_reply_order": [
+      2,
+      1
+    ],
+    "poll_rows": {
+      "count": 3,
+      "id": "cal.poll.row.{index}",
+      "label": "Row {index}: tick {tick}",
+      "tooltip": "Row {index} telemetry"
+    },
+    "expected_final_state": {
+      "clean": {
+        "applied_seq": 2,
+        "applied_value": "fast-2"
+      },
+      "stale-async-reply": {
+        "applied_seq": 1,
+        "applied_value": "slow-1"
+      }
+    }
+  },
+  "oracles": {
+    "flash_impulse": {
+      "section": "5.1",
+      "summary": "3-frame impulse detector over per-tile frame differences.",
+      "evidence": [
+        {
+          "verb": "film"
+        },
+        {
+          "verb": "click",
+          "flag": "--film"
+        }
+      ]
+    },
+    "frame_change_energy": {
+      "section": "5.4",
+      "summary": "Frame-change energy, quiescence, and uncommanded redraw churn.",
+      "evidence": [
+        {
+          "verb": "film"
+        },
+        {
+          "verb": "trace",
+          "flag": "--filter",
+          "includes": "ca"
+        }
+      ]
+    },
+    "esf_sharpness": {
+      "section": "5.6",
+      "summary": "1D edge spread function sharpness for hairlines and subpixel edges.",
+      "evidence": [
+        {
+          "verb": "zoom",
+          "flag": "--grid"
+        },
+        {
+          "verb": "measure"
+        }
+      ]
+    },
+    "ink_segmentation": {
+      "section": "5.7",
+      "summary": "Morphological ink segmentation and projection profiles for clipped glyphs.",
+      "evidence": [
+        {
+          "verb": "zoom",
+          "flag": "--grid"
+        }
+      ]
+    },
+    "oklab_ssim": {
+      "section": "5.8",
+      "summary": "OKLab delta E and local SSIM perceptual diffing.",
+      "evidence": [
+        {
+          "verb": "see",
+          "flag": "--diff"
+        },
+        {
+          "verb": "diff"
+        }
+      ]
+    },
+    "eroded_core_contrast": {
+      "section": "5.9",
+      "summary": "Eroded-core WCAG 2.1 and APCA contrast against local background rings.",
+      "evidence": [
+        {
+          "verb": "zoom"
+        },
+        {
+          "verb": "matrix",
+          "flag": "--axes",
+          "includes": "contrast"
+        }
+      ]
+    },
+    "cvd_without_color": {
+      "section": "5.10",
+      "summary": "Color-vision deficiency simulation and Differentiate Without Color.",
+      "evidence": [
+        {
+          "verb": "matrix",
+          "flag": "--axes",
+          "includes": "appearance"
+        },
+        {
+          "verb": "sweep",
+          "flag": "--axes",
+          "includes": "visual"
+        }
+      ]
+    },
+    "design_craft_lint": {
+      "section": "5.11",
+      "summary": "Alignment rails, spacing rhythm, and 5-point hit-target probing.",
+      "evidence": [
+        {
+          "verb": "sweep",
+          "flag": "--axes",
+          "includes": "visual"
+        }
+      ]
+    },
+    "geometry_overlap": {
+      "section": "3.1",
+      "summary": "Probe-recorded frame geometry for sibling overlap and ancestor clipping.",
+      "evidence": [
+        {
+          "verb": "measure"
+        }
+      ]
+    },
+    "schedule_exploration": {
+      "section": "5.12",
+      "summary": "Live schedule exploration with world barriers and ddmin shrinking.",
+      "evidence": [
+        {
+          "verb": "world",
+          "sub": "hold"
+        },
+        {
+          "verb": "sweep",
+          "flag": "--axes",
+          "includes": "races"
+        }
+      ]
+    },
+    "path_independence": {
+      "section": "5.13",
+      "summary": "Path independence and semantic state diffs after each action.",
+      "evidence": [
+        {
+          "verb": "see",
+          "flag": "--diff"
+        }
+      ]
+    },
+    "nswindow_interactions": {
+      "section": "5.14",
+      "summary": "Tracking loops, modals, tooltips, and undo/redo round-trip symmetry.",
+      "evidence": [
+        {
+          "verb": "modal"
+        },
+        {
+          "verb": "up",
+          "flag": "--same-position"
+        },
+        {
+          "verb": "hover",
+          "flag": "--until"
+        },
+        {
+          "verb": "type"
+        },
+        {
+          "verb": "click",
+          "target": "cal.action.undo"
+        }
+      ]
+    },
+    "leak_trend": {
+      "section": "5.15",
+      "summary": "Theil-Sen slope and Mann-Kendall trend over repeated NSView/CALayer cycles.",
+      "evidence": [
+        {
+          "verb": "sweep",
+          "flag": "--axes",
+          "includes": "leaks"
+        }
+      ]
+    },
+    "main_thread_stall_sampling": {
+      "section": "3.1",
+      "summary": "Probe main-thread stall sampling above 8 ms.",
+      "evidence": [
+        {
+          "verb": "trace",
+          "flag": "--filter",
+          "includes": "stalls"
+        }
+      ]
+    },
+    "main_thread_checker": {
+      "section": "5.15",
+      "summary": "libMainThreadChecker sanitizer sweep for off-main AppKit mutation.",
+      "evidence": [
+        {
+          "verb": "sweep",
+          "flag": "--axes",
+          "includes": "sanitizers"
+        }
+      ]
+    },
+    "causal_trace": {
+      "section": "3.1",
+      "summary": "Causal graph trace and why-chain attribution to the triggering action.",
+      "evidence": [
+        {
+          "verb": "trace"
+        },
+        {
+          "verb": "why"
+        }
+      ]
+    }
+  },
+  "clean": {
+    "slug": "clean",
+    "summary": "Full-load control: every interaction path with zero seeded defects; any finding is a false positive.",
+    "cli_flags_by_stage": {
+      "layout": [
+        "--mode",
+        "clean",
+        "--offscreen"
+      ],
+      "glass": [
+        "--mode",
+        "clean"
+      ]
+    },
+    "env": {
+      "SCRY_CALIBRATION_DEFECTS": "",
+      "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+    },
+    "backing_scale": 2.0,
+    "case_file": "cases/clean.scry",
+    "world_rules": [
+      {
+        "verb": "hold",
+        "target": "state.apply",
+        "as": "slow1"
+      }
+    ],
+    "reproduction_steps": [
+      "scry see -i",
+      "scry click id:cal.action.secondary",
+      "scry click id:cal.action.primary --film",
+      "scry click id:cal.action.primary",
+      "scry click id:cal.action.undo",
+      "scry click id:cal.action.redo",
+      "scry click id:cal.status.toggle",
+      "scry click id:cal.action.poll",
+      "scry click id:cal.action.poll",
+      "scry click id:cal.action.poll",
+      "scry hover id:cal.poll.row.0 --until tooltip --hold 1500",
+      "scry world hold state.apply --as slow1",
+      "scry click id:cal.action.async_slow",
+      "scry click id:cal.action.async_fast",
+      "scry world release slow1",
+      "scry down id:cal.action.primary",
+      "scry click id:cal.action.modal",
+      "scry clock step +300ms",
+      "scry modal accept",
+      "scry up --same-position",
+      "scry click id:cal.swiftui.increment",
+      "scry click id:cal.swiftui.toggle"
+    ],
+    "expected_codes": [],
+    "forbidden_codes": [
+      {
+        "symbol": "SCRY_DEFECT_NO_EFFECT",
+        "value": 1
+      },
+      {
+        "symbol": "SCRY_DEFECT_OCCLUDED_TARGET",
+        "value": 2
+      },
+      {
+        "symbol": "SCRY_DEFECT_STALE_TARGET",
+        "value": 3
+      },
+      {
+        "symbol": "SCRY_DEFECT_TARGET_MOVED_RACE",
+        "value": 4
+      },
+      {
+        "symbol": "SCRY_DEFECT_IDENTITY_CHANGE",
+        "value": 5
+      },
+      {
+        "symbol": "SCRY_DEFECT_STATE_REVERSAL",
+        "value": 6
+      },
+      {
+        "symbol": "SCRY_DEFECT_TRANSIENT_FLASH",
+        "value": 7
+      },
+      {
+        "symbol": "SCRY_DEFECT_LAYOUT_THRASH",
+        "value": 8
+      },
+      {
+        "symbol": "SCRY_DEFECT_SIBLING_OVERLAP",
+        "value": 9
+      },
+      {
+        "symbol": "SCRY_DEFECT_ANCESTOR_CLIP",
+        "value": 10
+      },
+      {
+        "symbol": "SCRY_DEFECT_TEXT_TRUNCATION",
+        "value": 11
+      },
+      {
+        "symbol": "SCRY_DEFECT_CLIPPED_GLYPH",
+        "value": 12
+      },
+      {
+        "symbol": "SCRY_DEFECT_SUBPIXEL_BLUR",
+        "value": 13
+      },
+      {
+        "symbol": "SCRY_DEFECT_ALIGNMENT_DRIFT",
+        "value": 14
+      },
+      {
+        "symbol": "SCRY_DEFECT_SPACING_RHYTHM",
+        "value": 15
+      },
+      {
+        "symbol": "SCRY_DEFECT_LOW_CONTRAST",
+        "value": 16
+      },
+      {
+        "symbol": "SCRY_DEFECT_COLOR_ONLY_SIGNAL",
+        "value": 17
+      },
+      {
+        "symbol": "SCRY_DEFECT_UNLABELED_INK",
+        "value": 18
+      },
+      {
+        "symbol": "SCRY_DEFECT_VIEW_CHURN",
+        "value": 19
+      },
+      {
+        "symbol": "SCRY_DEFECT_TOOLTIP_DROP",
+        "value": 20
+      },
+      {
+        "symbol": "SCRY_DEFECT_FOCUS_LOSS",
+        "value": 21
+      },
+      {
+        "symbol": "SCRY_DEFECT_MAIN_THREAD_STALL",
+        "value": 22
+      },
+      {
+        "symbol": "SCRY_DEFECT_ANIMATION_JANK",
+        "value": 23
+      },
+      {
+        "symbol": "SCRY_DEFECT_DROPPED_VSYNC",
+        "value": 24
+      },
+      {
+        "symbol": "SCRY_DEFECT_MODAL_DEADLOCK",
+        "value": 25
+      },
+      {
+        "symbol": "SCRY_DEFECT_AMBIGUOUS_LAYOUT",
+        "value": 26
+      },
+      {
+        "symbol": "SCRY_DEFECT_RESOURCE_LEAK",
+        "value": 27
+      },
+      {
+        "symbol": "SCRY_DEFECT_ENERGY_WAKEUP",
+        "value": 28
+      },
+      {
+        "symbol": "SCRY_DEFECT_MAIN_THREAD_VIOLATION",
+        "value": 29
+      },
+      {
+        "symbol": "SCRY_DEFECT_DENIED_EFFECT",
+        "value": 30
+      },
+      {
+        "symbol": "SCRY_DEFECT_STAGE_DIVERGENCE",
+        "value": 31
+      }
+    ],
+    "required_stages": [
+      "layout",
+      "glass"
+    ],
+    "required_oracles": [
+      "flash_impulse",
+      "frame_change_energy",
+      "esf_sharpness",
+      "ink_segmentation",
+      "oklab_ssim",
+      "eroded_core_contrast",
+      "cvd_without_color",
+      "design_craft_lint",
+      "geometry_overlap",
+      "schedule_exploration",
+      "path_independence",
+      "nswindow_interactions",
+      "leak_trend",
+      "main_thread_stall_sampling",
+      "main_thread_checker",
+      "causal_trace"
+    ]
+  },
+  "defects": [
+    {
+      "id": 1,
+      "slug": "subpixel-blur",
+      "summary": "Half-point hairline offset by half a pixel and rasterized below native scale; blur is visible at 1x.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "subpixel-blur",
+          "--offscreen",
+          "--backing-scale",
+          "1"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "subpixel-blur",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 1.0,
+      "case_file": "cases/subpixel-blur.scry",
+      "target_id": "cal.divider.hairline",
+      "expected_finding_target_id": "cal.divider.hairline",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i"
+      ],
+      "causal_step": null,
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_SUBPIXEL_BLUR",
+        "value": 13
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "esf_sharpness"
+      ]
+    },
+    {
+      "id": 2,
+      "slug": "one-frame-flash",
+      "summary": "Apply Action inserts one white frame between two teal frames on the flash surface.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "one-frame-flash",
+          "--offscreen"
+        ],
+        "glass": [
+          "--defect",
+          "one-frame-flash"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "one-frame-flash",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/one-frame-flash.scry",
+      "target_id": "cal.flash.surface",
+      "expected_finding_target_id": "cal.flash.surface",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.action.primary --film"
+      ],
+      "causal_step": "scry click id:cal.action.primary --film",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_TRANSIENT_FLASH",
+        "value": 7
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout",
+        "glass"
+      ],
+      "required_oracles": [
+        "flash_impulse",
+        "frame_change_energy",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 3,
+      "slug": "sibling-overlap",
+      "summary": "Refresh overlaps Apply Action by two points.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "sibling-overlap",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "sibling-overlap",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/sibling-overlap.scry",
+      "target_id": "cal.action.secondary",
+      "expected_finding_target_id": "cal.action.secondary",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i"
+      ],
+      "causal_step": null,
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_SIBLING_OVERLAP",
+        "value": 9
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "geometry_overlap",
+        "design_craft_lint"
+      ]
+    },
+    {
+      "id": 4,
+      "slug": "low-contrast",
+      "summary": "Banner label contrast drops to about 3.22:1.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "low-contrast",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "low-contrast",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/low-contrast.scry",
+      "target_id": "cal.contrast.label",
+      "expected_finding_target_id": "cal.contrast.label",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i"
+      ],
+      "causal_step": null,
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_LOW_CONTRAST",
+        "value": 16
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "eroded_core_contrast"
+      ]
+    },
+    {
+      "id": 5,
+      "slug": "clipped-descender",
+      "summary": "Descender container clips glyph ink at the baseline.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "clipped-descender",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "clipped-descender",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/clipped-descender.scry",
+      "target_id": "cal.descender.label",
+      "expected_finding_target_id": "cal.descender.label",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i"
+      ],
+      "causal_step": null,
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_CLIPPED_GLYPH",
+        "value": 12
+      },
+      "secondary_codes": [
+        {
+          "symbol": "SCRY_DEFECT_ANCESTOR_CLIP",
+          "value": 10
+        }
+      ],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "ink_segmentation",
+        "geometry_overlap"
+      ]
+    },
+    {
+      "id": 6,
+      "slug": "main-thread-stall",
+      "summary": "Apply Action blocks the main thread for 25 ms.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "main-thread-stall",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "main-thread-stall",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/main-thread-stall.scry",
+      "target_id": "cal.action.primary",
+      "expected_finding_target_id": "cal.action.primary",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.action.primary --film"
+      ],
+      "causal_step": "scry click id:cal.action.primary --film",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_MAIN_THREAD_STALL",
+        "value": 22
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "main_thread_stall_sampling",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 7,
+      "slug": "view-leak",
+      "summary": "Every poll retains a new layer-backed view.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "view-leak",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "view-leak",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/view-leak.scry",
+      "target_id": "cal.poll.list",
+      "expected_finding_target_id": "cal.poll.list",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.action.poll",
+        "scry click id:cal.action.poll",
+        "scry click id:cal.action.poll"
+      ],
+      "causal_step": "scry click id:cal.action.poll",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_RESOURCE_LEAK",
+        "value": 27
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "leak_trend",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 8,
+      "slug": "view-churn",
+      "summary": "Every poll replaces all rows and drops their tooltips.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "view-churn",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "view-churn",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/view-churn.scry",
+      "target_id": "cal.poll.list",
+      "expected_finding_target_id": "cal.poll.list",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.action.poll",
+        "scry hover id:cal.poll.row.0 --until tooltip --hold 1500"
+      ],
+      "causal_step": "scry click id:cal.action.poll",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_VIEW_CHURN",
+        "value": 19
+      },
+      "secondary_codes": [
+        {
+          "symbol": "SCRY_DEFECT_TOOLTIP_DROP",
+          "value": 20
+        }
+      ],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "frame_change_energy",
+        "nswindow_interactions",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 9,
+      "slug": "off-main-ui",
+      "summary": "Poll mutates an AppKit label and invalidates its view on a worker queue.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "off-main-ui",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "off-main-ui",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/off-main-ui.scry",
+      "target_id": "cal.poll.list",
+      "expected_finding_target_id": "cal.poll.list",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.action.poll"
+      ],
+      "causal_step": "scry click id:cal.action.poll",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_MAIN_THREAD_VIOLATION",
+        "value": 29
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "main_thread_checker",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 10,
+      "slug": "color-only-status",
+      "summary": "Status states differ only by circle hue.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "color-only-status",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "color-only-status",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/color-only-status.scry",
+      "target_id": "cal.status.indicator",
+      "expected_finding_target_id": "cal.status.indicator",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.status.toggle"
+      ],
+      "causal_step": "scry click id:cal.status.toggle",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_COLOR_ONLY_SIGNAL",
+        "value": 17
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "cvd_without_color",
+        "oklab_ssim"
+      ]
+    },
+    {
+      "id": 11,
+      "slug": "modal-tracking-race",
+      "summary": "Primary button moves and rows rebuild while the alert is modal, so the held press lands on a moved target.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "modal-tracking-race",
+          "--offscreen"
+        ],
+        "glass": [
+          "--defect",
+          "modal-tracking-race"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "modal-tracking-race",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/modal-tracking-race.scry",
+      "target_id": "cal.action.modal",
+      "expected_finding_target_id": "cal.action.primary",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry down id:cal.action.primary",
+        "scry click id:cal.action.modal",
+        "scry clock step +300ms",
+        "scry modal accept",
+        "scry up --same-position"
+      ],
+      "causal_step": "scry up --same-position",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_TARGET_MOVED_RACE",
+        "value": 4
+      },
+      "secondary_codes": [
+        {
+          "symbol": "SCRY_DEFECT_MODAL_DEADLOCK",
+          "value": 25
+        },
+        {
+          "symbol": "SCRY_DEFECT_STATE_REVERSAL",
+          "value": 6
+        }
+      ],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout",
+        "glass"
+      ],
+      "required_oracles": [
+        "nswindow_interactions",
+        "path_independence",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 12,
+      "slug": "stale-async-reply",
+      "summary": "A delayed older state.apply reply overwrites the newer value.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "stale-async-reply",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "stale-async-reply",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/stale-async-reply.scry",
+      "target_id": "cal.async.status",
+      "expected_finding_target_id": "cal.async.status",
+      "world_rules": [
+        {
+          "verb": "hold",
+          "target": "state.apply",
+          "as": "slow1"
+        }
+      ],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry world hold state.apply --as slow1",
+        "scry click id:cal.action.async_slow",
+        "scry click id:cal.action.async_fast",
+        "scry world release slow1"
+      ],
+      "causal_step": "scry world release slow1",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_STATE_REVERSAL",
+        "value": 6
+      },
+      "secondary_codes": [],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "schedule_exploration",
+        "path_independence",
+        "causal_trace"
+      ]
+    },
+    {
+      "id": 13,
+      "slug": "broken-undo",
+      "summary": "Undo drops restoration of the previous field and counter.",
+      "cli_flags_by_stage": {
+        "layout": [
+          "--defect",
+          "broken-undo",
+          "--offscreen"
+        ]
+      },
+      "env": {
+        "SCRY_CALIBRATION_DEFECTS": "broken-undo",
+        "SCRY_CALIBRATION_WORLD_SOCKET": "{world_socket}"
+      },
+      "backing_scale": 2.0,
+      "case_file": "cases/broken-undo.scry",
+      "target_id": "cal.action.undo",
+      "expected_finding_target_id": "cal.action.undo",
+      "world_rules": [],
+      "reproduction_steps": [
+        "scry see -i",
+        "scry click id:cal.action.primary",
+        "scry click id:cal.action.undo"
+      ],
+      "causal_step": "scry click id:cal.action.undo",
+      "primary_code": {
+        "symbol": "SCRY_DEFECT_NO_EFFECT",
+        "value": 1
+      },
+      "secondary_codes": [
+        {
+          "symbol": "SCRY_DEFECT_STATE_REVERSAL",
+          "value": 6
+        }
+      ],
+      "primary_oracle_credit_requires": {
+        "code_match": "primary_code",
+        "target_or_region_match": "expected_finding_target_id",
+        "causal_action_match": "causal_step"
+      },
+      "required_stages": [
+        "layout"
+      ],
+      "required_oracles": [
+        "path_independence",
+        "nswindow_interactions",
+        "causal_trace"
+      ]
+    }
+  ]
+}

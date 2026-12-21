@@ -1,0 +1,9 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-color-only-status
+scry see -i
+scry click id:cal.status.toggle
+scry see id:cal.status.indicator --diff
+scry zoom id:cal.status.indicator --scale 4
+scry matrix --axes appearance,contrast
+scry sweep --axes visual --budget 20s
+scry verdict
+scry close

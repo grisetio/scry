@@ -1,0 +1,7 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-low-contrast
+scry see -i
+scry zoom id:cal.contrast.label --scale 4
+scry measure id:cal.contrast.label id:cal.contrast.banner
+scry matrix --axes appearance,contrast
+scry verdict
+scry close

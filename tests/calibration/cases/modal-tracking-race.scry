@@ -1,0 +1,12 @@
+scry open examples/seeded-app/build/seeded-app --stage layout --session cal-modal-tracking-race
+scry see -i
+scry down id:cal.action.primary
+scry click id:cal.action.modal
+scry clock step +300ms
+scry modal accept
+scry up --same-position
+scry see --diff
+scry trace last
+scry why last
+scry verdict
+scry close
