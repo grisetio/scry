@@ -641,7 +641,7 @@ void act(Action *a, json_t *step) {
     }
     if (pictures) {
         ScryElementSnapshot orig = {0};
-        bool had_target = activation(a->cmd) && target != NULL;
+        bool had_target = (activation(a->cmd) || eq(a->cmd, "hover")) && target != NULL;
         if (had_target) orig = *target;
         start_meta = snapshot_frame(a, &images[0], "before");
         if (a->error) goto done;
