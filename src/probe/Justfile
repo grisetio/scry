@@ -1,0 +1,20 @@
+build:
+    make all
+
+objc:
+    make objc
+
+hosts:
+    make -C ../../tests/probe hosts
+
+verify-macho:
+    make verify-macho
+
+test *args:
+    @../../tests/probe/run_tests.sh {{args}}
+
+no-comments *args:
+    @cd ../.. && python3 -I checks/no-comments/check_no_comments.py --root . include/scry/probe.h src/probe tests/probe {{args}}
+
+clean:
+    make clean
