@@ -212,7 +212,10 @@ struct ReadinessView: View {
             field("Session", scope.sessionName, "auth.session")
             field("Target", scope.targetBinary, "auth.target")
             field("Mode / Sandbox", "\(scope.attachMode.rawValue) / \(scope.sandboxMode.rawValue)", "auth.mode")
-            field("Time limit", timed ? "\(ttl). Timed access allows reuse and reloads." : "\(ttl). One process only.", "auth.ttl")
+            field("Time limit",
+                  request.inline ? "\(ttl). Timed access allows reloads within this session. Use scry host authorize for a reusable token."
+                                 : (timed ? "\(ttl). Timed access allows reuse and reloads." : "\(ttl). One process only."),
+                  "auth.ttl")
             HStack(spacing: 10) {
                 Button("Deny") { model.decide(request.id, kind: nil) }
                     .keyboardShortcut(.cancelAction)

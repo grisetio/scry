@@ -66,8 +66,8 @@ final class Companion {
             let scope = GrantScope(authorizedDaemon: daemon, sessionName: "Inspector", targetBinary: "/Applications/Example.app/Contents/MacOS/Example",
                                    attachMode: .greybox, sandboxMode: .denyDefault)
             let request = PendingConsentRequest(requester: daemon, requesterPath: "/Applications/Scry.app/Contents/MacOS/scryd",
-                                                callerLabel: "Example", scope: scope, kind: .once,
-                                                ttlMS: 300_000, deadlineNs: 60_000_000_000, inline: true)
+                                                callerLabel: "Example", scope: scope, kind: preview == .active ? .timed : .once,
+                                                ttlMS: 300_000, deadlineNs: 60_000_000_000, inline: preview != .active)
             do {
                 try store.enqueue(request) { _ in }
                 if preview == .active {
@@ -258,10 +258,12 @@ final class ScryApplication: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private let window: NSWindow
 
     private let background: Bool
+    private let takeover: Bool
     private var statusItem: NSStatusItem?
 
-    init(preview: Preview?, service: GlassHostService?, background: Bool) {
+    init(preview: Preview?, service: GlassHostService?, background: Bool, takeover: Bool = false) {
         self.background = background
+        self.takeover = takeover
         model = Companion(preview: preview, service: service)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 764, height: 932),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -300,8 +302,12 @@ final class ScryApplication: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             DistributedNotificationCenter.default().addObserver(self, selector: #selector(interrupted(_:)),
                                                                  name: Notification.Name("com.apple.screenIsLocked"), object: nil,
                                                                  suspensionBehavior: .deliverImmediately)
+            service.start(takeover: takeover)
         }
-        if !background || !model.permissions.complete || model.service?.issue != nil { window.makeKeyAndOrderFront(nil) }
+        model.refreshHost()
+        if !background || !model.permissions.complete || model.service?.issue != nil || !model.authorization.pending.isEmpty {
+            window.makeKeyAndOrderFront(nil)
+        }
         model.setVisible(window.isVisible && window.occlusionState.contains(.visible))
         model.refresh()
     }
@@ -473,8 +479,7 @@ enum Entry {
                 }
                 let app = NSApplication.shared
                 app.setActivationPolicy(.regular)
-                service?.start(takeover: takeover)
-                let controller = ScryApplication(preview: preview, service: service, background: background)
+                let controller = ScryApplication(preview: preview, service: service, background: background, takeover: takeover)
                 app.delegate = controller
                 withExtendedLifetime(controller) { app.run() }
             }

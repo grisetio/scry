@@ -191,6 +191,16 @@ struct Tests {
         clock.set(pending.deadlineNs)
         store.decide(pending.id, kind: .timed)
         try check(store.snapshot().grants.isEmpty, "late approval ignored")
+        let inlineReq = PendingConsentRequest(requester: SelfCheck.daemon, requesterPath: "/Applications/Scry.app/Contents/MacOS/scryd",
+                                              callerLabel: "Inline", scope: scope, kind: .once,
+                                              ttlMS: 60_000, deadlineNs: clock.read() + 5_000_000_000, inline: true)
+        try store.enqueue(inlineReq) { _ in }
+        store.decide(inlineReq.id, kind: .timed)
+        guard let inlineGrant = store.snapshot().grants.first else { throw CheckFailure("inline timed approval failed") }
+        try store.claim(inlineGrant.id, scope: scope)
+        try check(try store.validateActive(inlineGrant.id, scope: scope, reload: true) == inlineGrant.expiresNs, "inline timed reload while attached")
+        store.finish(inlineGrant.id)
+        try check(store.snapshot().grants.isEmpty, "inline timed grant closes on disconnect")
         let restarted = AuthStore(clock: clock.read)
         try rejects(.required, "restart forgets grants") { _ = try restarted.authorized(token: first.token, scope: scope) }
     }
@@ -428,9 +438,22 @@ struct HostTests {
         defer { try? FileManager.default.removeItem(at: Tests.scratch) }
         let repo = Tests.build.appendingPathComponent("../../../..").standardizedFileURL
         try FileManager.default.copyItem(at: repo.appendingPathComponent("build/scry"), to: cli)
-        func command(_ args: String...) throws -> JSONObject {
+        let bundle = URL(fileURLWithPath: root).appendingPathComponent("Scry.app")
+        let macOS = bundle.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: macOS.appendingPathComponent("ScryApp"),
+                                                   withDestinationURL: Bundle.main.executableURL!.resolvingSymlinksInPath())
+        let plist: [String: Any] = [
+            "CFBundleExecutable": "ScryApp",
+            "CFBundleIdentifier": "io.griset.scry",
+            "CFBundleShortVersionString": SCRY_APP_VERSION
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+        func command(_ args: String..., bundleOverride: String? = nil, expectFail: String? = nil) throws -> JSONObject {
             let process = Process()
-            process.environment = ["HOME": root, SCRY_ENV_GLASS_HOST_SOCKET: socket, SCRY_ENV_APP_BUNDLE: "",
+            process.environment = ["HOME": root, SCRY_ENV_GLASS_HOST_SOCKET: socket,
+                                   SCRY_ENV_APP_BUNDLE: bundleOverride ?? bundle.path,
                                    SCRY_ENV_DISABLE_DEFAULT_APP_DISCOVERY: "1"]
             process.executableURL = cli
             process.arguments = ["--json", "host"] + args
@@ -439,8 +462,18 @@ struct HostTests {
             try process.run()
             let output = try pipe.fileHandleForReading.readToEnd() ?? Data()
             process.waitUntilExit()
-            guard process.terminationStatus == 0, let reply = try JSONSerialization.jsonObject(with: output) as? JSONObject,
-                  reply["ok"] as? Bool == true, let result = reply["result"] as? JSONObject,
+            guard let reply = try JSONSerialization.jsonObject(with: output) as? JSONObject else {
+                throw CheckFailure("scry host \(args): \(String(decoding: output, as: UTF8.self))")
+            }
+            if let code = expectFail {
+                guard process.terminationStatus != 0, reply["ok"] as? Bool == false,
+                      (reply["error"] as? JSONObject)?["code"] as? String == code else {
+                    throw CheckFailure("scry host \(args) expected \(code): \(String(decoding: output, as: UTF8.self))")
+                }
+                return reply
+            }
+            guard process.terminationStatus == 0, reply["ok"] as? Bool == true,
+                  let result = reply["result"] as? JSONObject,
                   let data = result["data"] as? JSONObject else {
                 throw CheckFailure("scry host \(args): \(String(decoding: output, as: UTF8.self))")
             }
@@ -468,8 +501,10 @@ struct HostTests {
         try Tests.check(tcc?["probed"] as? Bool == true && caller?["transport_authorized"] as? Bool == false
                         && fidelity?["verified"] as? [String] == [], "diagnostics without authorization or fidelity claims")
         let diagnostics = try command("status")
-        try Tests.check(diagnostics["peer_trusted"] as? Bool == true && diagnostics["transport_authorized"] as? Bool == false,
-                        "CLI authenticates diagnostics-only host")
+        try Tests.check(diagnostics["peer_trusted"] as? Bool == true && diagnostics["transport_authorized"] as? Bool == false
+                        && diagnostics["installation_match"] as? Bool == true,
+                        "CLI authenticates diagnostics-only host with matched installation")
+        _ = try command("status", bundleOverride: root + "/missing.app", expectFail: "HOST_APP_MISSING")
         try first.send("auth.list", id: 2)
         _ = try first.receive(error: "HOST_ADHOC_UNTRUSTED", id: 2)
         await app.relinquishForRelaunch()

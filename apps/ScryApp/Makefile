@@ -24,7 +24,7 @@ all: build/Scry build/AppIcon.icns
 build:
 	mkdir -p $@
 
-$(ARCHIVES): | glass
+$(ARCHIVES): glass ; @:
 
 .PHONY: glass
 glass:

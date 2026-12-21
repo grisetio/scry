@@ -260,7 +260,7 @@ final class AuthStore: @unchecked Sendable {
             grants[i].binding = nil
             expire(at: clock())
             if grants[i].state == .attached {
-                grants[i].state = grants[i].kind == .timed ? .approved : .closed
+                grants[i].state = (grants[i].kind == .timed && !grants[i].request.inline) ? .approved : .closed
             }
         }
         changed()
