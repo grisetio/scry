@@ -372,9 +372,18 @@ static void film(Action *a) {
     json_t *stored = GET(s->films, key);
     bool continuous = false;
     bool live_glass = false;
-    bool want_live = s->ledger.stage != SCRY_STAGE_LAYOUT && !has_action_arg &&
-                     !GET(a->args, "world") && !GET(a->args, "stage") &&
-                     (!stored || GET(a->args, "duration_ms") || GET(a->args, "max_frames"));
+    bool force_live = flag(a->args, "live");
+    if (force_live && (has_action_arg || GET(a->args, "world") || GET(a->args, "stage"))) {
+        reject(a, "INVALID_ARGUMENT", "film --live captures a fresh burst and cannot select an action, world or stage");
+        return;
+    }
+    if (force_live && s->ledger.stage == SCRY_STAGE_LAYOUT) {
+        reject(a, "FILM_UNAVAILABLE", "film --live needs a Glass session; layout sessions replay recorded action frames");
+        return;
+    }
+    bool want_live = s->ledger.stage != SCRY_STAGE_LAYOUT &&
+                     (force_live || (!has_action_arg && !GET(a->args, "world") && !GET(a->args, "stage") &&
+                                     (!stored || GET(a->args, "duration_ms") || GET(a->args, "max_frames"))));
     if (want_live) {
         json_t *params = json_object();
         json_int_t dur = integer(a->args, "duration_ms", 1000);
@@ -387,8 +396,8 @@ static void film(Action *a) {
         json_decref(params);
         if (!burst) {
             const char *code = str(a->error, "code", "");
-            if (eq(code, "UNSUPPORTED") || eq(code, "UNKNOWN_OP") || eq(code, "NOT_SUPPORTED") ||
-                eq(code, "UNSUPPORTED_OPERATION")) {
+            if (!force_live && (eq(code, "UNSUPPORTED") || eq(code, "UNKNOWN_OP") || eq(code, "NOT_SUPPORTED") ||
+                eq(code, "UNSUPPORTED_OPERATION"))) {
                 json_decref(a->error);
                 a->error = NULL;
             } else return;

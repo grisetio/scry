@@ -162,3 +162,126 @@ enum VMStatus: Equatable {
         }
     }
 }
+
+typealias JSONObject = [String: Any]
+
+struct HostLease: Decodable, Equatable {
+    var state = "released"
+    var owner = ""
+    var expiresInMs: UInt64 = 0
+    var tapActive = false
+    var tapKeyboardCovered = false
+    var tapDemonstrated = false
+    var busy: Bool { state == "active" || state == "paused-human-input" || state == "paused_human_input" }
+
+    var json: JSONObject {
+        ["state": state.replacingOccurrences(of: "-", with: "_"), "busy": busy, "owner": owner,
+         "expires_in_ms": expiresInMs, "tap_active": busy && tapActive,
+         "tap_keyboard_covered": busy && tapKeyboardCovered, "tap_demonstrated": busy && tapDemonstrated]
+    }
+}
+
+struct HostReadiness {
+    let signals: ScryGlassHostReadiness
+    let grants: Set<Permission>
+    let screenLock: String
+    let lease: HostLease
+    let serviceIssue: HostFailure?
+    let blockers: [(dimension: String, failure: HostFailure)]
+    let gaps: [String]
+    var permissionsReady: Bool { !blockers.contains { $0.dimension == "permissions" } }
+    var available: Bool { !blockers.contains { $0.dimension != "permissions" } }
+    var summary: String {
+        if lease.busy { return "In use" }
+        if serviceIssue != nil { return "Needs setup" }
+        if screenLock == "locked" { return "Locked" }
+        if signals.display_asleep { return "Display asleep" }
+        return available ? "Available" : "Unavailable"
+    }
+
+    init(_ input: ScryGlassHostReadiness, lease: HostLease = HostLease(), serviceIssue: HostFailure? = nil,
+         compatible: Bool = true, rejection: HostFailure? = nil) {
+        signals = input
+        self.lease = lease
+        self.serviceIssue = serviceIssue
+        var sample = input
+        var result = ScryGlassReadinessVerdict()
+        scry_glass_readiness_classify(&sample, &result)
+        grants = Set(Permission.allCases.filter { permission in
+            switch permission {
+            case .accessibility: input.accessibility
+            case .screenRecording: input.screen_recording
+            case .postEvent: input.post_event
+            case .inputMonitoring: input.listen_event
+            }
+        })
+        screenLock = String(cString: result.screen_locked)
+        let count = result.blocker_count
+        var items = withUnsafeBytes(of: &result.blockers) { bytes in
+            bytes.bindMemory(to: ScryGlassReadinessItem.self).prefix(count).map {
+                (String(cString: $0.dimension), HostFailure(String(cString: $0.code), String(cString: $0.message)))
+            }
+        }
+        let gapCount = result.gap_count
+        gaps = withUnsafeBytes(of: &result.gaps) { bytes in
+            bytes.bindMemory(to: UnsafePointer<CChar>?.self).prefix(gapCount).compactMap { $0.map(String.init(cString:)) }
+        }
+        if let serviceIssue { items.append(("availability", serviceIssue)) }
+        if !compatible { items.append(("availability", .version)) }
+        if let rejection, rejection != serviceIssue { items.append(("availability", rejection)) }
+        if lease.busy { items.append(("availability", .busy)) }
+        blockers = items
+    }
+
+    static func preview(_ permissions: Set<Permission>, active: Bool = false) -> Self {
+        var signals = ScryGlassHostReadiness()
+        signals.probed = true
+        signals.accessibility = permissions.contains(.accessibility)
+        signals.screen_recording = permissions.contains(.screenRecording)
+        signals.post_event = permissions.contains(.postEvent)
+        signals.listen_event = permissions.contains(.inputMonitoring)
+        signals.display_online = true
+        signals.display_active = true
+        signals.gui_available = true
+        signals.on_console = true
+        signals.login_done = true
+        signals.uid_matches = true
+        signals.screen_locked = -1
+        return Self(signals, lease: HostLease(state: active ? "active" : "released"))
+    }
+
+    var tcc: JSONObject {
+        var data: JSONObject = ["probed": signals.probed, "missing": Permission.allCases.filter { !grants.contains($0) }.map(\.rawValue)]
+        for permission in Permission.allCases { data[permission.rawValue] = grants.contains(permission) }
+        return data
+    }
+
+    var display: JSONObject {
+        ["display_id": signals.display_id, "online": signals.display_online, "active": signals.display_active,
+         "asleep": signals.display_asleep, "nominal_hz": signals.nominal_hz, "refresh_hz": signals.refresh_hz,
+         "backing_scale": signals.backing_scale]
+    }
+
+    var gui: JSONObject {
+        ["available": signals.gui_available, "on_console": signals.on_console, "login_done": signals.login_done,
+         "uid_matches": signals.uid_matches, "screen_locked": screenLock, "lock_state_verified": screenLock != "unknown"]
+    }
+
+    var json: JSONObject {
+        let recovery: String
+        switch blockers.first?.failure.code {
+        case "TCC_PREFLIGHT_DENIED": recovery = "Open Scry.app, allow the missing permissions and recheck."
+        case "HOST_SESSION_LOCKED", "HOST_DISPLAY_UNAVAILABLE": recovery = "Wake the display and unlock the console as this user."
+        default: recovery = blockers.first?.failure.message ?? "Request a scoped authorization before starting a session."
+        }
+        return ["permissions_ready": permissionsReady, "availability_ready": available, "ready_for_session": blockers.isEmpty,
+                "blockers": blockers.map { ["code": $0.failure.code, "dimension": $0.dimension, "message": $0.failure.message] },
+                "recovery": recovery]
+    }
+
+    static var fidelity: JSONObject {
+        ["verified": [String](), "unverified": ["geometry", "semantics", "ca_commits", "schedule", "layer_pixels",
+                                                "composited_glass", "live_backdrop", "hid_routing", "real_popover",
+                                                "statusbar", "modals", "promotion_120hz"]]
+    }
+}

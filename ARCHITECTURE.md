@@ -49,7 +49,7 @@ scryd (worktree-scoped stateful daemon)
         ├── stage=layout : libscry_probe.dylib (DYLD_INSERT_LIBRARIES or static link)
         └── stage=glass  : scry-glassd (CGEventPost + 60/120Hz SCStream + AX + attached probe)
              ├── VM backend (default): scry-vmd (Virtualization.framework + APFS clone + vsock)
-             └── Leased host backend (opt-in): exclusive input lease, auto-pause on human input
+             └── Local host backend (opt-in): signed Scry.app embeds the Glass engine (section 7)
 ```
 
 ### 3.1 Four Frozen Seams
@@ -81,11 +81,13 @@ Session & Lifecycle:
   scry status
   scry close [--all]
   scry doctor
+  scry host status | start [--app PATH] | authorize --target BIN (--print-token | --token-out-fd N)
+  scry host grants | revoke (<grant-id> | --all)
 
 Perceive & Evidence:
   scry see [@REF] [-i] [--diff]
   scry look [@REF] [--annotate] [--raw] [--out PATH]
-  scry film [ACTION_ID|last] [--stage layout|glass] [--world "..."]
+  scry film [ACTION_ID|last] [--stage layout|glass] [--world "..."] | scry film --live [--duration-ms MS]
   scry zoom @REF [--scale 4|8] [--grid]
   scry diff <imgA> <imgB>
   scry matrix --axes appearance,contrast,scale,motion,rtl [--presets ...]
@@ -187,3 +189,53 @@ scry/
 - **Wave 2 (after Wave 1 integrates cleanly onto `main`):**
   - **Slice 5 (`slice/integration-e2e`):** Unified `flake.nix`, `Justfile`, pinned GitHub Actions CI, `tests/integration/`, `skills/scry/SKILL.md`, full seeded-defect calibration pass (100% catch, 0% FP), and live proof catching real defects on `russet-menubar`.
   - **Slice 6 (`slice/glass-driver`):** `src/glass/`, `src/vm/` — full-fidelity `stage=glass` WindowServer driver (`CGEventPost`, 60/120 Hz `ScreenCaptureKit`, `AXUIElement`, grey-box probe bridge) and first-party `Virtualization.framework` macOS VM runner + optional leased host mode.
+
+## 7. Local Glass Permission Ownership (`Scry.app`)
+
+`stage=glass --host local` posts HID events, reads Accessibility trees, captures with ScreenCaptureKit, and runs a listen-only event tap on the operator's own desktop. macOS grants those permissions to one responsible process, so exactly one process owns them: the signed, LaunchServices-launched `Scry.app` (`io.griset.scry`, executable `Contents/MacOS/ScryApp`). No helper is assumed to inherit its grants.
+
+### 7.1 Components
+
+| Component | Role |
+| --- | --- |
+| `Scry.app` (`apps/ScryApp/`) | Embeds `libscry_glass_engine.a` and runs `GlassHostService` on `glass-host.sock` under `$HOME/Library/Application Support/Scry` (or a short user-private fallback under `_CS_DARWIN_USER_TEMP_DIR`). It owns the ownership lock, the per-session probe socket, the event tap, the host lease, and the in-memory grant store. Its window and menu bar item show permissions, availability, consent requests, active grants, and the active session. |
+| `libscry_glass_core.a` | Pure C11: TCC flag math, fidelity ledger, lease state machine, host protocol framing, forbidden-target and grant-scope helpers, readiness classification. No Apple frameworks (`verify-core-pure`). |
+| `libscry_auth.a` | Peer identity: `LOCAL_PEERCRED`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `proc_pidpath_audittoken`, and `SecCode` requirement checks. Security, CoreFoundation, and libbsm only (`verify-auth-pure`). |
+| `libscry_glass_engine.a` | Objective-C engine with an opaque `ScryGlassEngine` instance, cancellable waits, the embedded operation allowlist, AX timeouts per element, and bounded teardown. Shared by `Scry.app` and `scry-glassd`. |
+| `scry`, `scryd` | Link the host protocol and peer-auth objects. Shipped builds contain no mock-auth bypass; mock hosts exist only in `tests/cli` test builds compiled with `SCRY_TEST_BUILD`. |
+| `scry-glassd` | Thin wrapper over the engine for `--mode vm-guest`, standalone `--doctor`, and IPC tests. It never serves local host sessions. |
+
+Frozen headers: `include/scry/glass_host.h` (protocol version, `SCRY_APP_VERSION`, environment names, error codes, peer identity API) and `include/scry/glass_engine.h` (engine lifecycle). The wire schema is single-line NDJSON with the ops `host.status`, `auth.request`, `auth.list`, `auth.revoke`, `session.open`, `session.attach_target`, and `session.begin_reload`.
+
+### 7.2 Mutual authentication
+
+Every hop authenticates the peer from the kernel, never from a claimed identity:
+
+- **`scry` to `scryd`.** Before forwarding a token or any Glass command, `scry` inspects the daemon with `LOCAL_PEERTOKEN`: same effective UID, same audit session, valid signature, and the canonical path of its own sibling `scryd`. A Team-signed `scry` also requires `identifier "<id>.scryd"` with its own Team ID and `anchor apple generic`, and fails with `DAEMON_SIGNATURE_MISMATCH` against a stale daemon. A Team-signed `scryd` requires `identifier "<id>.scry"` from the same team for every outer or nested command that selects or touches local Glass, and rejects other callers with `HOST_CALLER_UNTRUSTED`.
+- **`scry` or `scryd` to `Scry.app`.** Both sides check the same UID and audit session. Clients require the host's signing identifier to be the bundle id, its executable path to equal the selected installation's `Contents/MacOS/ScryApp`, a matching protocol and app version, and, when the client is Team-signed, the same Team ID. A Team-signed host answers `host.status` for any same-session peer and reports `caller.transport_authorized` truthfully, accepts `auth.*` only from `<id>.scry` or `<id>.scryd` of its own team, and accepts `session.open` only from `<id>.scryd`. An ad-hoc host serves diagnostics only.
+
+### 7.3 Scoped grants
+
+Grants live only in `Scry.app` memory and vanish when it quits. Each grant has a random id, stores the SHA-256 of a 32-byte random token (compared in constant time), and binds the requester identity, the authorized daemon identity, the session name, the canonical target path, the attach mode, the sandbox mode, and an expiry. The target process is bound by PID and start time at attach. `once` grants cover one process; `timed` grants allow reuse and `scry reload` within the TTL. A missing, expired, revoked, or wrong-scope token fails closed (`HOST_AUTH_REQUIRED`, `HOST_AUTH_EXPIRED`, `HOST_AUTH_REVOKED`, `HOST_AUTH_SCOPE_MISMATCH`) and never triggers a broader prompt. Tokens travel only through `--auth-token-fd`, `--token-out-fd`, or `SCRY_GLASS_AUTH_TOKEN`, which `scry` unsets before spawning `scryd`; `scryd` strips them from options, journals, receipts, and target environments. The engine refuses `Scry.app` itself and other forbidden targets with `HOST_TARGET_FORBIDDEN`.
+
+### 7.4 Unified readiness
+
+`Scry.app`'s window, `ScryApp --doctor`, `scry doctor`, `scry host status`, and `scryd` session startup all read the same engine readiness query and the shared C classifier. Readiness has three dimensions that are never merged:
+
+1. **Permissions** (`tcc`): live preflights inside the executing `Scry.app` process, with attribution (`pid`, executable path, launch context, signing).
+2. **Availability**: installation and version match, caller authorization, display online, active, and awake, console session (`screen_locked` is `locked`, `unlocked`, or `unknown` with `lock_state_verified`), tap state, and lease state.
+3. **Demonstrated capabilities** (`fidelity.verified`): always `[]` from doctor, status, and onboarding. A capability becomes verified only after it is exercised on a target in an authorized session.
+
+`SCRY_DOCTOR_NO_FRAMEWORKS=1` keeps doctor deterministic for Tier 1 tests (no host contact, TCC reported as `skipped`). `SCRY_APP_BUNDLE` selects an installation and `SCRY_DISABLE_DEFAULT_APP_DISCOVERY=1` disables the `/Applications` default.
+
+### 7.5 Session lifecycle
+
+`scryd` sends `session.open` before it stops any existing layout session or launches a target, so a refusal leaves the previous session intact. After `session.ready`, `scryd` launches the target and sends `session.attach_target`; `Scry.app` verifies the live PID, start time, canonical path, and, for grey-box sessions, the probe hello (`offscreen=false`, sandbox mode, `posix_interpose`). Failure kills only the new target and releases the lease. Revocation, `[Stop Session]`, expiry, sleep, screen lock, user switch, and quit cancel the engine through a wake pipe, emit `host_terminated`, and release the lease within about one second. An EOF without `host_terminated` is `HOST_DISCONNECTED`, never `TARGET_CRASH`. `scry film --live` forces a live ScreenCaptureKit burst instead of replaying recorded action frames.
+
+### 7.6 Independence of other stages
+
+`stage=layout` needs no TCC permission and never contacts `Scry.app`. `stage=glass --host vm` stays on `scry-vmd` and `scry-glassd --mode vm-guest` inside the guest, with its own permissions. Neither depends on the local host service.
+
+### 7.7 Installation and verification
+
+TCC keys grants to the app's designated requirement, so they persist across upgrades only when every release is signed by the same Team ID with the same bundle id. Ad-hoc builds change their `cdhash` on every rebuild and lose their grants. `packaging/macos/package.sh` rejects version mismatches between `SCRY_VERSION` and the binaries, signs each component with its own identifier, and runs the bundled `Contents/share/scry/verify-install.sh`. After installation, `verify-install.sh --check-path --check-host` proves the signing authority per component, the `PATH` resolution of `scry` to the bundle CLI, and the structured host readiness. `tests/glass/run_local_proof.sh` is the opt-in end-to-end proof: a read-only mismatch phase, and a live phase gated on `--allow-live-host-proof` that drives only a disposable Scry-owned AppKit fixture. Pure Tier 1 checks (`just test`, `nix flake check`) never contact WindowServer, TCC, or `Scry.app`.

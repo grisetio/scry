@@ -134,7 +134,7 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          make -C src/glass verify-macho verify-core-pure
+          make -C src/glass verify-macho verify-core-pure verify-auth-pure
           runHook postCheck
         '';
         installPhase = ''
@@ -142,7 +142,11 @@
           mkdir -p "$out/bin" "$out/lib" "$out/include/scry"
           install -m 0755 src/glass/build/scry-glassd "$out/bin/scry-glassd"
           install -m 0644 src/glass/build/libscry_glass_core.a "$out/lib/libscry_glass_core.a"
+          install -m 0644 src/glass/build/libscry_glass_engine.a "$out/lib/libscry_glass_engine.a"
+          install -m 0644 src/glass/build/libscry_auth.a "$out/lib/libscry_auth.a"
           install -m 0644 include/scry/glass.h "$out/include/scry/glass.h"
+          install -m 0644 include/scry/glass_host.h "$out/include/scry/glass_host.h"
+          install -m 0644 include/scry/glass_engine.h "$out/include/scry/glass_engine.h"
           runHook postInstall
         '';
       };
@@ -304,13 +308,14 @@
           ];
         buildPhase = ''
           runHook preBuild
-          make -C tests/glass unit
+          make -C tests/glass unit auth
           runHook postBuild
         '';
         doCheck = true;
         checkPhase = ''
           runHook preCheck
           ./tests/glass/build/test_glass_unit
+          ./tests/glass/build/test_glass_auth
           ./tests/glass/build/test_fidelity_conformance
           ./tests/glass/build/test_vm_unit
           runHook postCheck

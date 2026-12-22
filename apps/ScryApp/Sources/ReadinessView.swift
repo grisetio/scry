@@ -28,6 +28,7 @@ private struct AllowButton: ButtonStyle {
         configuration.label
             .font(.body.weight(.medium))
             .foregroundStyle(.white)
+            .padding(.horizontal, 10)
             .frame(minWidth: 58, minHeight: 24)
             .background {
                 shape.fill(Color(rgb: palette.action))
@@ -55,38 +56,38 @@ struct ReadinessView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header.padding(.bottom, 16)
-                    HStack(alignment: .top, spacing: 12) {
-                        layout
-                        glass
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    Text("Host permissions")
-                        .font(.title3.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                        .padding(.top, 22)
-                        .padding(.bottom, 10)
-                    VStack(spacing: 0) {
-                        ForEach(Permission.allCases, id: \.self) { permission in
-                            if permission != .accessibility { rule.padding(.leading, 54) }
-                            permissionRow(permission)
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        header.padding(.bottom, 16)
+                        HStack(alignment: .top, spacing: 12) {
+                            layout
+                            glass
                         }
-                    }
-                    .background(card)
-                    Text("These permissions apply to Scry.app. If you run \(Text("--stage glass --host local").monospaced()) from a terminal, macOS checks the terminal app instead. A VM has its own permissions.")
-                        .font(.callout)
-                        .foregroundStyle(detail)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 12)
-                        .accessibilityIdentifier("host.attribution")
+                        if let issue = model.readiness.serviceIssue {
+                            Label(issue.message, systemImage: "exclamationmark.circle")
+                                .font(.callout.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 12)
+                                .accessibilityIdentifier("host.notice")
+                        }
+                        authorizations
+                        sectionTitle("Host permissions")
+                        permissionCard
+                        sectionTitle("Host service & availability")
+                        availability
+                    }
+                    .frame(maxWidth: 840)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 12)
+                    .padding(.bottom, 18)
                 }
-                .padding(.horizontal, 28)
-                .padding(.top, 12)
-                .padding(.bottom, 18)
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: model.authorization.pending.first?.id) { _, request in
+                    if let request { reader.scrollTo(request) }
+                }
             }
-            .scrollBounceBehavior(.basedOnSize)
             if let message = model.message {
                 rule
                 Text(message)
@@ -105,6 +106,181 @@ struct ReadinessView: View {
         .frame(minWidth: 680, minHeight: 470)
         .onChange(of: vmIsReport) { _, isReport in if !isReport { showVM = false } }
         .transaction { if reduceMotion { $0.disablesAnimations = true } }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.title3.weight(.semibold))
+            .accessibilityAddTraits(.isHeader)
+            .padding(.top, 18)
+            .padding(.bottom, 8)
+    }
+
+    private func field(_ title: String, _ value: String, _ id: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(title).fontWeight(.medium).foregroundStyle(ink).frame(width: 105, alignment: .leading)
+            Text(verbatim: value).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(id)
+    }
+
+    private func interval(_ ms: UInt64) -> String {
+        if ms < 1000 { return "\(ms) ms" }
+        let seconds = (ms + 999) / 1000
+        if seconds < 60 { return "\(seconds) sec" }
+        return seconds % 60 == 0 ? "\(seconds / 60) min" : "\(seconds / 60) min \(seconds % 60) sec"
+    }
+
+    private var authorizations: some View {
+        let auth = model.authorization
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                sectionTitle("Local session authorizations")
+                Spacer()
+                if !auth.pending.isEmpty {
+                    Text("\(auth.pending.count) pending").font(.callout.weight(.medium))
+                } else if auth.grants.isEmpty && auth.active == nil {
+                    Text("No sessions authorized").font(.callout).foregroundStyle(detail)
+                        .accessibilityIdentifier("auth.empty")
+                }
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if let request = auth.pending.first {
+                    prompt(request)
+                }
+                if let session = auth.active {
+                    if !auth.pending.isEmpty { rule }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Active session · \(session.scope.sessionName)", systemImage: "eye.fill")
+                                .font(.headline)
+                                .accessibilityIdentifier("auth.active")
+                            Text(verbatim: session.scope.targetBinary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .font(.callout).foregroundStyle(detail)
+                            Text("\(session.kind == .once ? "Once" : "Timed") · \(session.scope.attachMode.rawValue) · \(session.scope.sandboxMode.rawValue)")
+                                .font(.callout).foregroundStyle(detail)
+                        }
+                        Spacer()
+                        Button("Stop session", action: model.stopSession)
+                            .accessibilityIdentifier("auth.stop")
+                    }
+                    .padding(16)
+                }
+                ForEach(auth.grants.filter { $0.kind == .timed || $0.state == .approved }) { grant in
+                    if auth.active != nil || !auth.pending.isEmpty || grant.id != auth.grants.first?.id { rule }
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: grant.scope.sessionName).fontWeight(.medium)
+                            Text(verbatim: grant.scope.targetBinary).fixedSize(horizontal: false, vertical: true)
+                            Text("\(grant.scope.attachMode.rawValue) · \(grant.scope.sandboxMode.rawValue)")
+                                .foregroundStyle(detail)
+                        }
+                        .font(.callout)
+                        Spacer()
+                        Text("\(grant.kind == .timed ? "Timed" : "Once") · \(interval(grant.remainingMS(at: model.now))) left")
+                            .monospacedDigit().foregroundStyle(detail).font(.callout)
+                            .accessibilityIdentifier("auth.remaining.\(grant.id)")
+                        Button("Revoke") { model.revoke(grant.id) }
+                            .accessibilityLabel("Revoke \(grant.scope.sessionName)")
+                            .accessibilityIdentifier("auth.revoke.\(grant.id)")
+                    }
+                    .padding(16)
+                }
+            }
+            .background(card)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("auth.sessions")
+    }
+
+    private func prompt(_ request: PendingConsentRequest) -> some View {
+        let scope = request.scope
+        let ttl = interval(request.ttlMS)
+        let timed = request.kind == .timed || request.inline
+        return VStack(alignment: .leading, spacing: 7) {
+            Label("Allow this app to be tested on your Mac?", systemImage: "hand.raised")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Text("Local Glass can capture your display and send clicks and keystrokes to the target.")
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(detail).font(.callout)
+            field("Caller", request.requester.signingId + (request.requester.teamId.isEmpty ? " · Ad hoc" : " · \(request.requester.teamId)"), "auth.caller")
+            field("Executable", request.requesterPath, "auth.executable")
+            if !request.callerLabel.isEmpty { field("Caller label", request.callerLabel, "auth.label") }
+            field("Session", scope.sessionName, "auth.session")
+            field("Target", scope.targetBinary, "auth.target")
+            field("Mode / Sandbox", "\(scope.attachMode.rawValue) / \(scope.sandboxMode.rawValue)", "auth.mode")
+            field("Time limit",
+                  request.inline ? "\(ttl). Timed access allows reloads within this session. Use scry host authorize for a reusable token."
+                                 : (timed ? "\(ttl). Timed access allows reuse and reloads." : "\(ttl). One process only."),
+                  "auth.ttl")
+            HStack(spacing: 10) {
+                Button("Deny") { model.decide(request.id, kind: nil) }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("auth.deny")
+                Spacer()
+                if timed {
+                    Button("Allow timed · \(ttl)") { model.decide(request.id, kind: .timed) }
+                        .accessibilityIdentifier("auth.timed")
+                }
+                Button("Allow once") { model.decide(request.id, kind: .once) }
+                    .buttonStyle(AllowButton(palette: palette))
+                    .accessibilityIdentifier("auth.once")
+            }
+            .padding(.top, 6)
+        }
+        .padding(16)
+        .id(request.id)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("auth.pending")
+    }
+
+    private var availability: some View {
+        let sample = model.readiness
+        let signals = sample.signals
+        let identity = model.service?.identity
+        let launch = identity?.context ?? "launch_services"
+        let display = !signals.display_online ? "Offline" : (signals.display_asleep ? "Asleep" : (signals.display_active ? "Awake and active" : "Inactive"))
+        let console = signals.gui_available && signals.on_console && signals.login_done && signals.uid_matches
+        let signing = identity.map { "\($0.host.mode) · \($0.host.principal.signingId) \($0.host.principal.teamId)" } ?? "Developer ID · Preview"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                field("Service", model.service?.running == false ? "Not hosting" : "Running", "host.service")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                field("Launch", launch == "launch_services" ? "LaunchServices" : launch.capitalized, "host.launch")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(identity?.evidence ?? "Simulated launch context.")
+            }
+            if model.service?.identity.devDirectory != nil {
+                field("Peer policy", "Development only · Ad-hoc peers allowed", "host.development")
+            }
+            field("Signing", signing, "host.signing")
+            HStack {
+                field("Display", display, "host.display").frame(maxWidth: .infinity, alignment: .leading)
+                field("Screen lock", sample.screenLock.capitalized, "host.lock").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                field("Console", console ? "Active" : "Unavailable", "host.console").frame(maxWidth: .infinity, alignment: .leading)
+                field("Host lease", sample.lease.state.replacingOccurrences(of: "-", with: " ").capitalized, "host.lease")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            rule
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Open signed Scry.app via LaunchServices to grant Glass permissions and approve its signed CLI’s sessions.")
+                    .accessibilityIdentifier("host.attribution")
+                Text("These checks don’t verify live capture or input. Only an authorized session can demonstrate them.")
+                    .accessibilityIdentifier("host.fidelity")
+            }
+            .font(.callout).foregroundStyle(detail)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(card)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("host.availability")
     }
 
     private var header: some View {
@@ -167,7 +343,7 @@ struct ReadinessView: View {
         .accessibilityIdentifier("stage.layout")
         .frame(minWidth: 176, maxWidth: 218, maxHeight: .infinity, alignment: .topLeading)
         .padding(.horizontal, 18)
-        .padding(.vertical, 15)
+        .padding(.vertical, 13)
         .background(card)
         .help("--stage layout checks for scry, scryd and libscry_probe.dylib. No test is run.")
     }
@@ -187,12 +363,19 @@ struct ReadinessView: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("stage.glass.host")
             .help("Host permissions for Scry.app only. No live session is tested.")
+            HStack {
+                Text("Host service")
+                Spacer()
+                status(model.readiness.summary, passed: model.readiness.available)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("stage.glass.availability")
             vmStatus.frame(minHeight: 24)
         }
         .font(.callout)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.horizontal, 18)
-        .padding(.vertical, 15)
+        .padding(.vertical, 13)
         .background(card)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("stage.glass")
@@ -257,6 +440,32 @@ struct ReadinessView: View {
         .background(surface)
     }
 
+    private var compactPermissions: Bool {
+        model.permissions.complete && !model.permissions.screenRequested
+    }
+
+    private var permissionCard: some View {
+        VStack(spacing: 0) {
+            if compactPermissions {
+                HStack(spacing: 0) {
+                    permissionRow(.accessibility)
+                    permissionRow(.screenRecording)
+                }
+                rule.padding(.horizontal, 18)
+                HStack(spacing: 0) {
+                    permissionRow(.postEvent)
+                    permissionRow(.inputMonitoring)
+                }
+            } else {
+                ForEach(Permission.allCases, id: \.self) { permission in
+                    if permission != .accessibility { rule.padding(.leading, 54) }
+                    permissionRow(permission)
+                }
+            }
+        }
+        .background(card)
+    }
+
     private func permissionRow(_ permission: Permission) -> some View {
         let granted = model.permissions.grants.contains(permission)
         return VStack(spacing: 10) {
@@ -268,10 +477,13 @@ struct ReadinessView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(permission.title).font(.body.weight(.semibold))
-                    Text(permission.purpose)
-                        .font(.callout)
-                        .foregroundStyle(detail)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .help(permission.purpose)
+                    if !compactPermissions {
+                        Text(permission.purpose)
+                            .font(.callout)
+                            .foregroundStyle(detail)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
                 status(granted ? "Allowed" : "Not allowed", passed: granted)
@@ -304,7 +516,7 @@ struct ReadinessView: View {
             }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.vertical, 11)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(permission.identifier)
     }
@@ -333,7 +545,9 @@ struct ReadinessView: View {
                     .help("Copy an export command for this terminal session.")
             }
         }
+        .frame(maxWidth: 840)
         .padding(.horizontal, 28)
+        .frame(maxWidth: .infinity)
         .padding(.vertical, 16)
         .background(surface)
         .accessibilityElement(children: .contain)

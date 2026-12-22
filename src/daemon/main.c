@@ -8,6 +8,8 @@
 char state_dir[SCRY_MAX_PATH];
 volatile sig_atomic_t stopping;
 uint64_t ttl_ms;
+ScryPeerIdentity daemon_self;
+bool daemon_self_known;
 
 static void stop_signal(int signo) {
     (void)signo;
@@ -124,7 +126,14 @@ typedef struct {
     char *output;
     size_t sent, len;
     uint64_t deadline;
+    Caller caller;
 } Client;
+
+static void client_release(Client *c) {
+    if (c->input.bytes) scry_secret_zero(c->input.bytes, c->input.capacity);
+    free(c->input.bytes);
+    free(c->output);
+}
 
 static bool serve(struct pollfd *p, Client *c) {
     if (!p->revents) return scry_monotonic_ns() < c->deadline;
@@ -133,7 +142,8 @@ static bool serve(struct pollfd *p, Client *c) {
         int rc = receive_json(p->fd, &c->input, &request);
         if (rc == -1) return false;
         if (!rc) return true;
-        json_t *reply = dispatch(request);
+        if (c->input.bytes) scry_secret_zero(c->input.bytes, c->input.capacity);
+        json_t *reply = dispatch(request, &c->caller);
         json_decref(request);
         c->output = json_dumps(reply, JSON_COMPACT);
         if (!c->output || strlen(c->output) > SCRY_MAX_LINE_BYTES) {
@@ -178,8 +188,7 @@ static int server(int listener) {
         for (nfds_t i = count - 1; i > 0 && !stopping; i--) {
             if (serve(&fds[i], &clients[i])) continue;
             close(fds[i].fd);
-            free(clients[i].input.bytes);
-            free(clients[i].output);
+            client_release(&clients[i]);
             count--;
             fds[i] = fds[count];
             clients[i] = clients[count];
@@ -188,18 +197,20 @@ static int server(int listener) {
             int fd = accept_peer(listener);
             if (fd < 0) continue;
             fds[count] = (struct pollfd){.fd = fd, .events = POLLIN};
-            clients[count++] = (Client){.deadline = scry_monotonic_ns() + 5000 * NS_PER_MS};
+            clients[count] = (Client){.deadline = scry_monotonic_ns() + 5000 * NS_PER_MS};
+            clients[count].caller.inspected = scry_peer_inspect_fd(fd, &clients[count].caller.peer) == 0;
+            count++;
         }
     }
     for (nfds_t i = 1; i < count; i++) {
         close(fds[i].fd);
-        free(clients[i].input.bytes);
-        free(clients[i].output);
+        client_release(&clients[i]);
     }
     return result;
 }
 
 int main(int argc, char **argv) {
+    unsetenv(SCRY_ENV_GLASS_AUTH_TOKEN);
     const char *dir = NULL, *path = getenv(SCRY_ENV_SOCKET), *ttl = getenv(SCRY_ENV_SESSION_TTL_MS);
     for (int i = 1; i < argc; i++) {
         if (eq(argv[i], "--foreground")) continue;
@@ -212,6 +223,7 @@ int main(int argc, char **argv) {
         }
     }
     ttl_ms = parse_ms(ttl, SCRY_DEFAULT_SESSION_TTL_MS);
+    daemon_self_known = scry_peer_inspect_self(&daemon_self) == 0;
     register_core_hooks();
     char raw[SCRY_MAX_PATH], pid[SCRY_MAX_PATH], socket[SCRY_MAX_PATH], link[SCRY_MAX_PATH] = "";
     umask(0077);

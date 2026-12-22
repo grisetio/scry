@@ -11,12 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define FRAME_MEMORY_BUDGET (1024ULL * 1024ULL * 1024ULL)
 #define MAX_DIMENSION 16384u
 #define LOOK_DEADLINE_MS 2000ULL
-
-static atomic_uint_fast64_t g_artifact_seq;
 
 typedef struct {
     uint8_t *pixels;
@@ -33,6 +32,8 @@ typedef struct {
 @property(nonatomic) NSUInteger complete;
 @property(nonatomic) NSUInteger idle;
 @property(nonatomic) NSUInteger dropped;
+@property(nonatomic) NSUInteger blank;
+@property(nonatomic) NSUInteger suspended;
 @property(nonatomic) uint64_t bytes;
 @property(nonatomic) uint64_t firstSampleNs;
 @property(nonatomic) uint64_t lastSampleNs;
@@ -94,6 +95,8 @@ typedef struct {
         uint64_t display_ns = display ? scry_glass_mach_ticks_to_ns(display.unsignedLongLongValue) : 0;
         uint64_t sample_ns = display_ns > 0 ? display_ns : capture;
         if (!status || status.integerValue != SCFrameStatusComplete) {
+            if (status.integerValue == SCFrameStatusBlank) _blank++;
+            if (status.integerValue == SCFrameStatusSuspended) _suspended++;
             if (status.integerValue == SCFrameStatusIdle) {
                 _idle++;
                 if (_firstSampleNs == 0) _firstSampleNs = sample_ns;
@@ -142,12 +145,16 @@ typedef struct {
 }
 @end
 
-static bool wait_for(dispatch_semaphore_t sem, uint64_t deadline) {
-    while (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW)) {
+static bool wait_for(ScryGlassDaemon *d, dispatch_semaphore_t sem, uint64_t deadline, bool *cancelled) {
+    if (cancelled) *cancelled = false;
+    for (;;) {
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_MSEC)) == 0) return true;
+        if (d && atomic_load(&d->cancelled)) {
+            if (cancelled) *cancelled = true;
+            return false;
+        }
         if (scry_glass_now_monotonic_ns() >= deadline) return false;
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, false);
     }
-    return true;
 }
 
 static CGDirectDisplayID display_for_rect(CGRect r) {
@@ -168,6 +175,7 @@ static CGDirectDisplayID display_for_rect(CGRect r) {
 }
 
 static NSScreen *screen_for(CGDirectDisplayID did) {
+    if (!NSThread.isMainThread) return nil;
     for (NSScreen *s in NSScreen.screens) {
         NSNumber *n = s.deviceDescription[@"NSScreenNumber"];
         if (n && n.unsignedIntValue == did) return s;
@@ -175,9 +183,7 @@ static NSScreen *screen_for(CGDirectDisplayID did) {
     return nil;
 }
 
-void scry_glass_display_query(ScryGlassDaemon *d) {
-    CGDirectDisplayID did = d->display_id ? d->display_id : CGMainDisplayID();
-    d->display_id = did;
+static void display_metrics(CGDirectDisplayID did, double *scale_out, double *refresh_out, uint32_t *hz_out, NSInteger *max_fps_out) {
     double scale = 0, refresh = 0;
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
     if (mode) {
@@ -192,21 +198,111 @@ void scry_glass_display_query(ScryGlassDaemon *d) {
         if (screen.backingScaleFactor > 0) scale = screen.backingScaleFactor;
         max_fps = screen.maximumFramesPerSecond;
     }
-    d->refresh_hz = refresh;
-    d->backing_scale = scale > 0 && isfinite(scale) ? scale : 1.0;
     uint32_t hz = max_fps > 0 ? (uint32_t)max_fps : (refresh > 0 ? (uint32_t)lround(refresh) : 0);
-    d->nominal_hz = hz > 0 ? hz : 60u;
+    *scale_out = scale > 0 && isfinite(scale) ? scale : 1.0;
+    *refresh_out = refresh;
+    *hz_out = hz > 0 ? hz : 60u;
+    if (max_fps_out) *max_fps_out = max_fps;
+}
+
+void scry_glass_display_query(ScryGlassDaemon *d) {
+    CGDirectDisplayID did = d->display_id ? d->display_id : CGMainDisplayID();
+    d->display_id = did;
+    display_metrics(did, &d->backing_scale, &d->refresh_hz, &d->nominal_hz, NULL);
 }
 
 json_t *scry_glass_display_json(const ScryGlassDaemon *d) {
     CGDirectDisplayID did = d->display_id ? d->display_id : CGMainDisplayID();
     CGRect b = CGDisplayBounds(did);
     NSScreen *screen = screen_for(did);
-    return json_pack("{s:I,s:f,s:I,s:f,s:I,s:b,s:{s:f,s:f,s:f,s:f},s:b,s:b}", "display_id", (json_int_t)did, "refresh_hz",
+    return json_pack("{s:I,s:f,s:I,s:f,s:I,s:b,s:{s:f,s:f,s:f,s:f},s:b,s:b,s:b}", "display_id", (json_int_t)did, "refresh_hz",
                      d->refresh_hz, "maximum_fps", (json_int_t)(screen ? screen.maximumFramesPerSecond : 0), "backing_scale",
                      d->backing_scale, "nominal_hz", (json_int_t)d->nominal_hz, "nominal_hz_from_screen", screen != nil,
                      "bounds", "x", b.origin.x, "y", b.origin.y, "w", b.size.width, "h", b.size.height, "asleep",
-                     CGDisplayIsAsleep(did) != 0, "online", CGDisplayIsOnline(did) != 0);
+                     CGDisplayIsAsleep(did) != 0, "online", CGDisplayIsOnline(did) != 0, "active", CGDisplayIsActive(did) != 0);
+}
+
+static bool dict_bool(CFDictionaryRef dict, CFStringRef key, int *tri) {
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    if (!v) {
+        if (tri) *tri = -1;
+        return false;
+    }
+    bool out = false;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) out = CFBooleanGetValue((CFBooleanRef)v);
+    else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        long long n = 0;
+        CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &n);
+        out = n != 0;
+    } else {
+        if (tri) *tri = -1;
+        return false;
+    }
+    if (tri) *tri = out ? 1 : 0;
+    return out;
+}
+
+void scry_glass_readiness_query(ScryGlassHostReadiness *out, uint32_t display_id) {
+    memset(out, 0, sizeof(*out));
+    out->screen_locked = -1;
+    ScryGlassTccState tcc;
+    scry_glass_tcc_preflight(&tcc);
+    out->accessibility = tcc.accessibility;
+    out->screen_recording = tcc.screen_recording;
+    out->post_event = tcc.post_event;
+    out->listen_event = tcc.listen_event;
+    out->probed = tcc.probed;
+    CGDirectDisplayID did = display_id ? display_id : CGMainDisplayID();
+    out->display_id = did;
+    out->display_online = did != kCGNullDirectDisplay && CGDisplayIsOnline(did) != 0;
+    out->display_active = did != kCGNullDirectDisplay && CGDisplayIsActive(did) != 0;
+    out->display_asleep = did != kCGNullDirectDisplay && CGDisplayIsAsleep(did) != 0;
+    if (did != kCGNullDirectDisplay) display_metrics(did, &out->backing_scale, &out->refresh_hz, &out->nominal_hz, NULL);
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (session) {
+        out->gui_available = true;
+        out->on_console = dict_bool(session, kCGSessionOnConsoleKey, NULL);
+        out->login_done = dict_bool(session, kCGSessionLoginDoneKey, NULL);
+        CFTypeRef uid = CFDictionaryGetValue(session, kCGSessionUserIDKey);
+        long long n = -1;
+        if (uid && CFGetTypeID(uid) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)uid, kCFNumberLongLongType, &n);
+        out->uid_matches = n >= 0 && (uid_t)n == getuid();
+        int locked = -1;
+        dict_bool(session, CFSTR("CGSSessionScreenIsLocked"), &locked);
+        out->screen_locked = locked;
+        CFRelease(session);
+    }
+}
+
+json_t *scry_glass_readiness_json(const ScryGlassHostReadiness *r) {
+    ScryGlassReadinessVerdict v;
+    scry_glass_readiness_classify(r, &v);
+    json_t *blockers = json_array();
+    for (size_t i = 0; i < v.blocker_count; i++) {
+        json_array_append_new(blockers, json_pack("{s:I,s:s,s:s,s:s}", "bit", (json_int_t)v.blockers[i].bit, "code", v.blockers[i].code,
+                                                  "dimension", v.blockers[i].dimension, "message", v.blockers[i].message));
+    }
+    json_t *gaps = json_array();
+    for (size_t i = 0; i < v.gap_count; i++) json_array_append_new(gaps, json_string(v.gaps[i]));
+    return json_pack("{s:{s:b,s:b,s:b,s:b,s:b},s:{s:I,s:b,s:b,s:b,s:I,s:f,s:f},s:{s:b,s:b,s:b,s:b,s:s,s:b},s:b,s:b,s:b,s:o,s:o}",
+                     "tcc", "accessibility", r->accessibility, "screen_recording", r->screen_recording, "post_event", r->post_event,
+                     "listen_event", r->listen_event, "probed", r->probed, "display", "display_id", (json_int_t)r->display_id, "online",
+                     r->display_online, "active", r->display_active, "asleep", r->display_asleep, "nominal_hz", (json_int_t)r->nominal_hz,
+                     "refresh_hz", r->refresh_hz, "backing_scale", r->backing_scale, "gui_session", "available", r->gui_available,
+                     "on_console", r->on_console, "login_done", r->login_done, "uid_matches", r->uid_matches, "screen_locked",
+                     v.screen_locked, "lock_state_verified", v.lock_state_verified, "permissions_ready", v.permissions_ready,
+                     "availability_ready", v.availability_ready, "ready", v.ready, "blockers", blockers, "unverified_gaps", gaps);
+}
+
+bool scry_glass_availability_gate(ScryGlassDaemon *d, char *code, size_t code_cap, char *msg, size_t msg_cap) {
+    ScryGlassHostReadiness r;
+    scry_glass_readiness_query(&r, d->display_id);
+    ScryGlassReadinessVerdict v;
+    scry_glass_readiness_classify(&r, &v);
+    if (v.availability_ready) return true;
+    scry_glass_set_error(code, code_cap, msg, msg_cap, v.availability_code, "%s; live WindowServer actuation and capture are refused",
+                         v.availability_message);
+    return false;
 }
 
 int scry_glass_resolve_capture_rect(ScryGlassDaemon *d) {
@@ -271,9 +367,28 @@ static NSData *encode_png(const ScryCapturedFrame *f) {
 }
 
 static bool evidence_dir(ScryGlassDaemon *d, char *code, size_t code_cap, char *msg, size_t msg_cap) {
+    if (d->evidence_dir_fd >= 0) return true;
+    if (d->embedded_host) {
+        scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "embedded session has no verified evidence directory");
+        return false;
+    }
     int rc = scry_glass_ensure_dir(d->evidence_dir);
-    if (rc) scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "evidence dir %s: %s", d->evidence_dir, strerror(-rc));
+    char err[SCRY_MAX_TEXT] = "";
+    if (rc == 0) {
+        int fd = scry_glass_open_evidence_dir(d->evidence_dir, err, sizeof(err));
+        if (fd >= 0) d->evidence_dir_fd = fd;
+        else rc = fd;
+    }
+    if (rc) {
+        scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "evidence dir %s: %s", d->evidence_dir,
+                             err[0] ? err : strerror(-rc));
+    }
     return rc == 0;
+}
+
+static void cancel_error(ScryGlassDaemon *d, char *code, size_t code_cap, char *msg, size_t msg_cap) {
+    if (!scry_glass_session_gate(d, code, code_cap, msg, msg_cap)) return;
+    scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CANCELLED, "capture cancelled");
 }
 
 static ScryGlassCollector *run_stream(ScryGlassDaemon *d, NSUInteger max_frames, uint64_t duration_ms, bool *target_listed,
@@ -290,7 +405,12 @@ static ScryGlassCollector *run_stream(ScryGlassDaemon *d, NSUInteger max_frames,
                                                    lookup = e;
                                                    dispatch_semaphore_signal(listed);
                                                  }];
-    if (!wait_for(listed, deadline) || !content) {
+    bool cancelled = false;
+    if (!wait_for(d, listed, deadline, &cancelled) || !content) {
+        if (cancelled) {
+            cancel_error(d, code, code_cap, msg, msg_cap);
+            return nil;
+        }
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "SCShareableContent unavailable: %s",
                              lookup.localizedDescription.UTF8String ?: "timed out");
         return nil;
@@ -342,11 +462,13 @@ static ScryGlassCollector *run_stream(ScryGlassDaemon *d, NSUInteger max_frames,
       dispatch_semaphore_signal(started);
     }];
     NSString *failure = nil;
-    if (!wait_for(started, deadline)) failure = @"SCStream start timed out";
+    if (!wait_for(d, started, deadline, &cancelled)) failure = cancelled ? @"cancelled" : @"SCStream start timed out";
     else if (start_error) failure = start_error.localizedDescription;
     else {
         uint64_t end = scry_glass_now_monotonic_ns() + window_ms * 1000000ULL;
-        if (!wait_for(collector.done, end) && max_frames == 1) failure = @"no complete SCStream frame within the deadline";
+        if (!wait_for(d, collector.done, end, &cancelled) && (max_frames == 1 || cancelled)) {
+            failure = cancelled ? @"cancelled" : @"no complete SCStream frame within the deadline";
+        }
     }
     @synchronized(collector) {
         [collector finishLocked];
@@ -357,9 +479,11 @@ static ScryGlassCollector *run_stream(ScryGlassDaemon *d, NSUInteger max_frames,
       stop_error = e;
       dispatch_semaphore_signal(stopped);
     }];
-    if (!wait_for(stopped, scry_glass_now_monotonic_ns() + NSEC_PER_SEC)) collector.stopFailure = @"SCStream stop timed out";
+    if (!wait_for(NULL, stopped, scry_glass_now_monotonic_ns() + NSEC_PER_SEC, NULL)) collector.stopFailure = @"SCStream stop timed out";
     else if (stop_error) collector.stopFailure = stop_error.localizedDescription ?: @"SCStream stop failed";
     [stream removeStreamOutput:collector type:SCStreamOutputTypeScreen error:nil];
+    dispatch_sync(queue, ^{
+    });
     NSString *stream_failure = nil;
     @synchronized(collector) {
         stream_failure = collector.failure;
@@ -368,7 +492,14 @@ static ScryGlassCollector *run_stream(ScryGlassDaemon *d, NSUInteger max_frames,
         failure = [NSString stringWithFormat:@"SCStream stopped with error after %lu frames: %@", (unsigned long)collector.complete,
                                              stream_failure];
     }
-    if (!failure && collector.complete == 0) failure = @"SCStream produced no complete frame";
+    if (!failure && collector.complete == 0) {
+        failure = [NSString stringWithFormat:@"SCStream produced no complete frame (blank=%lu suspended=%lu idle=%lu)", (unsigned long)collector.blank,
+                                             (unsigned long)collector.suspended, (unsigned long)collector.idle];
+    }
+    if (failure && [failure isEqualToString:@"cancelled"]) {
+        cancel_error(d, code, code_cap, msg, msg_cap);
+        return nil;
+    }
     if (failure) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "%s", failure.UTF8String);
         return nil;
@@ -382,7 +513,10 @@ static bool prepare(ScryGlassDaemon *d, json_t *params, char *code, size_t code_
                              "appearance matrix variants cannot be applied to a black-box target; capture is unmodified");
         return false;
     }
-    if (scry_glass_resolve_capture_rect(d) != 0) {
+    if (!scry_glass_session_gate(d, code, code_cap, msg, msg_cap)) return false;
+    int rect_rc = scry_glass_resolve_capture_rect(d);
+    if (!scry_glass_availability_gate(d, code, code_cap, msg, msg_cap)) return false;
+    if (rect_rc != 0) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_TARGET_MISSING, "target pid %d has no on-screen window",
                              (int)d->target_pid);
         return false;
@@ -408,7 +542,7 @@ static json_t *surfaces_json(bool popover_in_rect, bool statusbar_in_rect) {
 bool scry_glass_emit_artifact_chunks(ScryGlassDaemon *d, const uint8_t *bytes, size_t len, char *artifact_id_out, size_t id_cap) {
     if (!d || d->client_fd < 0 || !bytes || len == 0 || len > SCRY_GLASS_MAX_ARTIFACT_BYTES || !artifact_id_out || id_cap == 0) return false;
     char id[48];
-    snprintf(id, sizeof(id), "art-%llu", (unsigned long long)(atomic_fetch_add(&g_artifact_seq, 1) + 1));
+    snprintf(id, sizeof(id), "art-%llu", (unsigned long long)(atomic_fetch_add(&d->artifact_seq, 1) + 1));
     if (strlen(id) >= id_cap) return false;
     size_t total = (len + SCRY_GLASS_ARTIFACT_CHUNK_BYTES - 1) / SCRY_GLASS_ARTIFACT_CHUNK_BYTES;
     for (size_t seq = 0; seq < total; seq++) {
@@ -465,13 +599,13 @@ json_t *scry_glass_look(ScryGlassDaemon *d, json_t *params, char *code, size_t c
         return NULL;
     }
     uint64_t rev = ++d->image_rev;
-    char path[SCRY_MAX_PATH];
-    if (snprintf(path, sizeof(path), "%s/look-%llu-%llu.png", d->evidence_dir, (unsigned long long)d->active_action_id,
-                 (unsigned long long)rev) >= (int)sizeof(path)) {
+    char name[96], path[SCRY_MAX_PATH];
+    snprintf(name, sizeof(name), "look-%llu-%llu.png", (unsigned long long)d->active_action_id, (unsigned long long)rev);
+    if (snprintf(path, sizeof(path), "%s/%s", d->evidence_dir, name) >= (int)sizeof(path)) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "evidence path too long");
         return NULL;
     }
-    int rc = scry_glass_write_file_atomic(path, png.bytes, png.length);
+    int rc = scry_glass_write_file_atomic_at(d->evidence_dir_fd, name, png.bytes, png.length);
     if (rc) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "write %s: %s", path, strerror(-rc));
         return NULL;
@@ -495,8 +629,9 @@ json_t *scry_glass_look(ScryGlassDaemon *d, json_t *params, char *code, size_t c
         json_object_set_new(frame, "artifact_id", json_string(art_id));
     }
     note_capture_evidence(d, listed, popover, statusbar);
-    json_t *out = json_pack("{s:o,s:b,s:I,s:o}", "frame", frame, "target_window_listed", listed, "idle_frames", (json_int_t)c.idle,
-                            "surfaces", surfaces_json(popover, statusbar));
+    json_t *out = json_pack("{s:o,s:b,s:I,s:I,s:I,s:o}", "frame", frame, "target_window_listed", listed, "idle_frames", (json_int_t)c.idle,
+                            "blank_frames", (json_int_t)c.blank, "suspended_frames", (json_int_t)c.suspended, "surfaces",
+                            surfaces_json(popover, statusbar));
     if (out && c.stopFailure) json_object_set_new(out, "stream_stop_error", json_string(c.stopFailure.UTF8String ?: ""));
     return out;
 }
@@ -514,10 +649,11 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
     bool popover = false, statusbar = false;
     scry_glass_check_capture_surfaces(d, &popover, &statusbar);
     bool want_transfer = d->include_base64 || d->mode == SCRY_GLASS_MODE_VM_GUEST || json_is_true(json_object_get(params, "include_base64"));
-    char dir[SCRY_MAX_PATH], manifest_path[SCRY_MAX_PATH];
-    if (snprintf(dir, sizeof(dir), "%s/film-%llu-%llu", d->evidence_dir, (unsigned long long)d->active_action_id,
-                 (unsigned long long)scry_glass_now_uptime_ns()) >= (int)sizeof(dir) - 32 ||
-        scry_glass_ensure_dir(dir) != 0) {
+    char dir_name[96], dir[SCRY_MAX_PATH], manifest_path[SCRY_MAX_PATH];
+    snprintf(dir_name, sizeof(dir_name), "film-%llu-%llu", (unsigned long long)d->active_action_id, (unsigned long long)scry_glass_now_uptime_ns());
+    int film_fd = -1;
+    if (snprintf(dir, sizeof(dir), "%s/%s", d->evidence_dir, dir_name) >= (int)sizeof(dir) - 32 ||
+        (film_fd = scry_glass_open_private_dir_at(d->evidence_dir_fd, dir_name, true)) < 0) {
         scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CAPTURE_FAILED, "cannot create film directory");
         return NULL;
     }
@@ -528,12 +664,21 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
     json_t *frames = json_array();
     uint32_t dropped = (uint32_t)c.dropped, written = 0;
     bool transfer_failed = false;
+    bool cancelled = false;
     for (NSUInteger i = 0; records && times && !transfer_failed && i < n; i++) {
+        if (atomic_load(&d->cancelled)) {
+            cancelled = true;
+            scry_glass_set_error(code, code_cap, msg, msg_cap, SCRY_GLASS_ERR_CANCELLED,
+                                 "film encoding cancelled after %lu of %lu frames", (unsigned long)written, (unsigned long)n);
+            break;
+        }
         const ScryCapturedFrame *f = &c.frames[i];
         NSData *png = encode_png(f);
         ScryGlassFrameRecord *r = &records[written];
-        snprintf(r->path, sizeof(r->path), "%s/frame-%04lu.png", dir, (unsigned long)i);
-        if (!png || png.length > SCRY_GLASS_MAX_ARTIFACT_BYTES || scry_glass_write_file_atomic(r->path, png.bytes, png.length)) {
+        char frame_name[64];
+        snprintf(frame_name, sizeof(frame_name), "frame-%04lu.png", (unsigned long)i);
+        snprintf(r->path, sizeof(r->path), "%s/%s", dir, frame_name);
+        if (!png || png.length > SCRY_GLASS_MAX_ARTIFACT_BYTES || scry_glass_write_file_atomic_at(film_fd, frame_name, png.bytes, png.length)) {
             dropped++;
             continue;
         }
@@ -559,7 +704,8 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
         json_array_append_new(frames, fj);
         written++;
     }
-    if (transfer_failed) {
+    if (transfer_failed || cancelled) {
+        close(film_fd);
         free(records);
         free(times);
         json_decref(frames);
@@ -577,7 +723,8 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
     ScryGlassFilmManifest m = {.action_id = d->active_action_id, .nominal_hz = d->nominal_hz, .backing_scale = d->backing_scale,
                                .frame_count = written, .dropped_frames = dropped, .continuous = continuous,
                                .promotion_120hz_measured = promoted, .median_interval_ms = median, .frames = records};
-    int rc = (records && times) ? scry_glass_manifest_write_file(&m, manifest_path) : -1;
+    int rc = (records && times) ? scry_glass_manifest_write_at(&m, film_fd, "manifest.json") : -1;
+    close(film_fd);
     free(records);
     free(times);
     if (rc) {
@@ -600,6 +747,8 @@ json_t *scry_glass_film(ScryGlassDaemon *d, json_t *params, char *code, size_t c
     json_object_set_new(out, "span_ms", json_real(span_ms));
     json_object_set_new(out, "duration_ms", json_integer(duration));
     json_object_set_new(out, "artifact_transfer", json_boolean(want_transfer));
+    json_object_set_new(out, "blank_frames", json_integer((json_int_t)c.blank));
+    json_object_set_new(out, "suspended_frames", json_integer((json_int_t)c.suspended));
     json_object_set_new(out, "surfaces", surfaces_json(popover, statusbar));
     if (c.stopFailure) json_object_set_new(out, "stream_stop_error", json_string(c.stopFailure.UTF8String ?: ""));
     return out;

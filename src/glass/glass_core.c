@@ -165,7 +165,9 @@ static bool is_actuation_op(const char *op) {
 uint32_t scry_glass_required_tcc_for_op(ScryGlassMode mode, ScryGlassAttachMode attach_mode, const char *op) {
     if (!op) return SCRY_TCC_NONE;
     if (is_actuation_op(op)) {
-        return mode == SCRY_GLASS_MODE_HOST_LEASE ? (SCRY_TCC_POST_EVENT | SCRY_TCC_LISTEN_EVENT) : SCRY_TCC_POST_EVENT;
+        uint32_t mask = mode == SCRY_GLASS_MODE_HOST_LEASE ? (SCRY_TCC_POST_EVENT | SCRY_TCC_LISTEN_EVENT) : SCRY_TCC_POST_EVENT;
+        if (!strcmp(op, "resize") || !strcmp(op, "modal")) mask |= SCRY_TCC_ACCESSIBILITY;
+        return mask;
     }
     if (!strcmp(op, "see")) return attach_mode == SCRY_GLASS_ATTACH_GREYBOX ? SCRY_TCC_NONE : SCRY_TCC_ACCESSIBILITY;
     if (!strcmp(op, "look") || !strcmp(op, "film")) return SCRY_TCC_SCREEN_RECORDING;
@@ -285,13 +287,33 @@ static bool lease_held(const ScryGlassLease *lease) {
     return lease->state == SCRY_LEASE_ACTIVE || lease->state == SCRY_LEASE_PAUSED_HUMAN_INPUT;
 }
 
+static void lease_expire(ScryGlassLease *lease) {
+    lease->state = SCRY_LEASE_EXPIRED;
+    lease_close_lock(lease);
+}
+
 static bool lease_check_expiry(ScryGlassLease *lease, uint64_t now_ns) {
-    if (lease->state == SCRY_LEASE_EXPIRED) return true;
+    if (lease->state == SCRY_LEASE_EXPIRED) {
+        lease_close_lock(lease);
+        return true;
+    }
     if (lease_held(lease) && now_ns >= lease->expires_ns) {
-        lease->state = SCRY_LEASE_EXPIRED;
+        lease_expire(lease);
         return true;
     }
     return false;
+}
+
+bool scry_glass_lease_expire_if_due(ScryGlassLease *lease, uint64_t now_ns) {
+    if (!lease || !lease_held(lease) || now_ns < lease->expires_ns) return false;
+    lease_expire(lease);
+    return true;
+}
+
+void scry_glass_lease_clamp_expiry(ScryGlassLease *lease, uint64_t max_expires_ns) {
+    if (!lease || max_expires_ns == 0 || !lease_held(lease) || lease->expires_ns <= max_expires_ns) return;
+    lease->expires_ns = max_expires_ns;
+    lease->ttl_ns = max_expires_ns > lease->acquired_ns ? max_expires_ns - lease->acquired_ns : 0;
 }
 
 static void lease_pause(ScryGlassLease *lease, ScryGlassPauseReason reason, uint64_t now_ns) {
@@ -419,7 +441,7 @@ bool scry_glass_lease_on_hid_event(
         return false;
     }
     if (now_ns >= lease->expires_ns) {
-        lease->state = SCRY_LEASE_EXPIRED;
+        lease_expire(lease);
         return false;
     }
     if (synthetic) {
@@ -1007,6 +1029,87 @@ int scry_glass_manifest_write_file(const ScryGlassFilmManifest *manifest, const 
     with_newline[len] = '\n';
     with_newline[len + 1] = '\0';
     int rc = scry_glass_write_file_atomic(path, with_newline, len + 1);
+    free(with_newline);
+    return rc == 0 ? 0 : -1;
+}
+
+static bool safe_basename(const char *name) {
+    if (!name || !*name || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) >= 256) return false;
+    return strchr(name, '/') == NULL;
+}
+
+int scry_glass_write_file_atomic_at(int dirfd, const char *name, const void *bytes, size_t len) {
+    if (dirfd < 0 || !safe_basename(name) || (!bytes && len)) return -EINVAL;
+    char tmp[300];
+    int fd = -1;
+    for (int attempt = 0; attempt < 16 && fd < 0; attempt++) {
+        snprintf(tmp, sizeof(tmp), ".%s.tmp-%08x", name, arc4random());
+        fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0 && errno != EEXIST) return -errno;
+    }
+    if (fd < 0) return -EEXIST;
+    int err = 0;
+    for (size_t off = 0; off < len;) {
+        ssize_t n = write(fd, (const char *)bytes + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            err = n < 0 ? errno : EIO;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (!err && fsync(fd) != 0) err = errno;
+    if (close(fd) != 0 && !err) err = errno;
+    if (!err && renameat(dirfd, tmp, dirfd, name) != 0) err = errno;
+    if (err) unlinkat(dirfd, tmp, 0);
+    return -err;
+}
+
+int scry_glass_open_private_dir_at(int dirfd, const char *name, bool create) {
+    if (!safe_basename(name)) return -EINVAL;
+    if (create && mkdirat(dirfd, name, 0700) != 0 && errno != EEXIST) return -errno;
+    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return -EPERM;
+    }
+    return fd;
+}
+
+int scry_glass_open_evidence_dir(const char *path, char *err, size_t err_cap) {
+    if (!path || path[0] != '/') {
+        if (err && err_cap) snprintf(err, err_cap, "evidence dir must be an absolute path");
+        return -EINVAL;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        if (err && err_cap) snprintf(err, err_cap, "open evidence dir %s: %s", path, strerror(e));
+        return -e;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        if (err && err_cap) snprintf(err, err_cap, "evidence dir %s is not a directory owned by uid %u", path, (unsigned)geteuid());
+        return -EPERM;
+    }
+    return fd;
+}
+
+int scry_glass_manifest_write_at(const ScryGlassFilmManifest *manifest, int dirfd, const char *name) {
+    char *text = NULL;
+    if (dirfd < 0 || scry_glass_manifest_to_json_string(manifest, &text) != 0) return -1;
+    size_t len = strlen(text);
+    char *with_newline = realloc(text, len + 2);
+    if (!with_newline) {
+        free(text);
+        return -1;
+    }
+    with_newline[len] = '\n';
+    with_newline[len + 1] = '\0';
+    int rc = scry_glass_write_file_atomic_at(dirfd, name, with_newline, len + 1);
     free(with_newline);
     return rc == 0 ? 0 : -1;
 }

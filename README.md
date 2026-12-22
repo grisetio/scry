@@ -26,6 +26,22 @@ just fmt
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system specification, verified macOS platform findings, frozen contracts, and implementation slice plan.
 
+## Local Glass on your own desktop
+
+`stage=glass --host local` runs inside the signed `Scry.app`, which owns the macOS permissions and asks before each session. Install a Team-signed `Scry.app` (see [packaging/macos/README.md](packaging/macos/README.md)), open it once to grant permissions, and drive it with the bundle CLI:
+
+```sh
+/Applications/Scry.app/Contents/share/scry/verify-install.sh --check-path --check-host
+scry doctor
+scry host status
+scry host start
+scry open ./build/MyApp --stage glass --host local
+scry host grants
+scry host revoke --all
+```
+
+`just test-glass-local-proof --phase mismatch` runs the read-only proof checks. The live phase drives a disposable fixture window and runs only with `--allow-live-host-proof`.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

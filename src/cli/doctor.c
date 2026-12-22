@@ -2,7 +2,6 @@
 
 #include "cli.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -13,8 +12,6 @@
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
-
-typedef bool (*ScryPreflightFn)(void);
 
 int scry_cli_resolve_self_path(char *out_path, size_t out_size) {
     if (!out_path || out_size == 0) {
@@ -135,6 +132,36 @@ int scry_cli_find_artifact(
     return -1;
 }
 
+int scry_cli_resolve_daemon(
+    const ScryPeerIdentity *self,
+    bool check_build_dir,
+    char *out_canon,
+    size_t out_size) {
+    if (!out_canon || out_size == 0) {
+        return -1;
+    }
+    out_canon[0] = '\0';
+    char raw[SCRY_MAX_PATH];
+    if (self && !self->is_adhoc) {
+        char self_dir[SCRY_MAX_PATH];
+        if (scry_cli_resolve_self_dir(self_dir, sizeof(self_dir)) != 0) {
+            return -1;
+        }
+        int n = snprintf(raw, sizeof(raw), "%s/scryd", self_dir);
+        if (n <= 0 || (size_t)n >= sizeof(raw) || !file_ok(raw, true)) {
+            return -1;
+        }
+    } else if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, check_build_dir, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    char canon[PATH_MAX];
+    if (!realpath(raw, canon)) {
+        return -1;
+    }
+    int w = snprintf(out_canon, out_size, "%s", canon);
+    return (w < 0 || (size_t)w >= out_size) ? -1 : 0;
+}
+
 static int find_repo_artifact(const char *rel_path, bool require_executable, char *out_path, size_t out_size) {
     char dir[SCRY_MAX_PATH];
     if (!rel_path || !*rel_path || scry_cli_resolve_self_dir(dir, sizeof(dir)) != 0) {
@@ -165,19 +192,6 @@ static void read_sysctl_str(const char *name, char *buf, size_t size, const char
         return;
     }
     snprintf(buf, size, "%s", fallback ? fallback : "unknown");
-}
-
-static const char *probe_symbol_preflight(void *handle, const char *sym_name) {
-    if (!handle) {
-        return "unavailable";
-    }
-    void *sym = dlsym(handle, sym_name);
-    if (!sym) {
-        return "unavailable";
-    }
-    ScryPreflightFn fn = NULL;
-    memcpy(&fn, &sym, sizeof(fn));
-    return fn() ? "granted" : "denied";
 }
 
 static bool ping_daemon_if_present(const char *sock_path) {
@@ -260,8 +274,10 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
     char path_glassd[SCRY_MAX_PATH];
     char path_vmd[SCRY_MAX_PATH];
 
+    ScryPeerIdentity self_peer;
+    bool have_self_peer = (scry_peer_inspect_self(&self_peer) == 0);
     bool has_scry = (scry_cli_resolve_self_path(path_scry, sizeof(path_scry)) == 0);
-    bool has_scryd = (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, true, path_scryd, sizeof(path_scryd)) == 0);
+    bool has_scryd = (scry_cli_resolve_daemon(have_self_peer ? &self_peer : NULL, true, path_scryd, sizeof(path_scryd)) == 0);
     bool has_probe = (scry_cli_find_artifact(SCRY_ENV_PROBE_DYLIB, "libscry_probe.dylib", false, true, path_probe, sizeof(path_probe)) == 0) ||
                      (find_repo_artifact("src/probe/build/libscry_probe.dylib", false, path_probe, sizeof(path_probe)) == 0);
     bool has_glassd = (scry_cli_find_artifact(SCRY_ENV_GLASS_BIN, "scry-glassd", true, true, path_glassd, sizeof(path_glassd)) == 0) ||
@@ -272,25 +288,25 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
     const char *no_fw = getenv(SCRY_ENV_DOCTOR_NO_FRAMEWORKS);
     bool skip_fw = (no_fw && no_fw[0] != '\0' && strcmp(no_fw, "0") != 0);
 
-    const char *tcc_screen = "skipped";
-    const char *tcc_post = "skipped";
-    const char *tcc_listen = "skipped";
-    const char *tcc_ax = "skipped";
-
-    if (!skip_fw) {
-        void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL);
-        tcc_screen = probe_symbol_preflight(cg, "CGPreflightScreenCaptureAccess");
-        tcc_post = probe_symbol_preflight(cg, "CGPreflightPostEventAccess");
-        tcc_listen = probe_symbol_preflight(cg, "CGPreflightListenEventAccess");
-        if (cg) {
-            dlclose(cg);
-        }
-        void *as = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY | RTLD_LOCAL);
-        tcc_ax = probe_symbol_preflight(as, "AXIsProcessTrusted");
-        if (as) {
-            dlclose(as);
-        }
+    const char *host_sock_env = getenv(SCRY_ENV_GLASS_HOST_SOCKET);
+    bool query_host = !skip_fw || (host_sock_env && host_sock_env[0] != '\0');
+    ScryHostReport report;
+    memset(&report, 0, sizeof(report));
+    if (query_host) {
+        scry_cli_host_report(&report, NULL);
     }
+    bool host_tcc_live = query_host && report.status && report.version_compatible;
+    json_t *host_tcc = host_tcc_live ? json_object_get(report.status, "tcc") : NULL;
+    const char *tcc_mode = "skipped";
+    if (query_host) {
+        tcc_mode = host_tcc_live ? "host-service" :
+                   !report.reachable ? (report.app.installed ? "host-not-running" : "app-missing") : "host-untrusted";
+    }
+    const char *unknown = query_host ? "unverified" : "skipped";
+    const char *tcc_screen = host_tcc_live ? scry_cli_tcc_value(host_tcc, "screen_recording") : unknown;
+    const char *tcc_post = host_tcc_live ? scry_cli_tcc_value(host_tcc, "post_event") : unknown;
+    const char *tcc_listen = host_tcc_live ? scry_cli_tcc_value(host_tcc, "listen_event") : unknown;
+    const char *tcc_ax = host_tcc_live ? scry_cli_tcc_value(host_tcc, "accessibility") : unknown;
 
     char state_dir[SCRY_MAX_PATH];
     if (scry_ipc_resolve_state_dir(
@@ -321,25 +337,23 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
         glass_vm_reason = "scryd binary not found";
     }
 
-    bool all_tcc_granted =
-        strcmp(tcc_screen, "granted") == 0 &&
-        strcmp(tcc_post, "granted") == 0 &&
-        strcmp(tcc_listen, "granted") == 0 &&
-        strcmp(tcc_ax, "granted") == 0;
-
     const char *glass_host_status = "unavailable";
-    const char *glass_host_reason = "missing scry-glassd";
-    if (!has_scryd) {
-        glass_host_reason = "scryd binary not found";
-    } else if (!has_glassd) {
-        glass_host_reason = "scry-glassd binary not found";
-    } else if (skip_fw) {
-        glass_host_reason = "TCC preflights skipped via SCRY_DOCTOR_NO_FRAMEWORKS";
-    } else if (!all_tcc_granted) {
-        glass_host_reason = "host TCC permissions not all granted";
-    } else {
+    const char *glass_host_code = "";
+    const char *glass_host_recovery = "";
+    char glass_host_reason[SCRY_HOST_MSG_CAP + 96];
+    if (!query_host) {
+        snprintf(glass_host_reason, sizeof(glass_host_reason),
+                 "Scry.app host service not queried (SCRY_DOCTOR_NO_FRAMEWORKS=1 and SCRY_GLASS_HOST_SOCKET unset)");
+    } else if (!has_scryd) {
+        snprintf(glass_host_reason, sizeof(glass_host_reason), "scryd binary not found");
+    } else if (report.ready) {
         glass_host_status = "ready";
-        glass_host_reason = "scry-glassd and all host TCC permissions granted";
+        snprintf(glass_host_reason, sizeof(glass_host_reason),
+                 "Scry.app host service reachable; installation, version, caller, permissions and availability ready");
+    } else {
+        glass_host_code = report.code;
+        glass_host_recovery = report.recovery;
+        snprintf(glass_host_reason, sizeof(glass_host_reason), "[%s] %s", report.code, report.message);
     }
 
     uint64_t duration_us = (scry_monotonic_ns() - t0) / 1000ULL;
@@ -393,7 +407,11 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
         json_object_set_new(bins_obj, "scry-vmd", make_binary_entry(has_vmd, path_vmd));
 
         json_t *tcc_obj = json_object();
-        json_object_set_new(tcc_obj, "mode", json_string(skip_fw ? "skipped" : "preflight"));
+        json_object_set_new(tcc_obj, "mode", json_string(tcc_mode));
+        if (host_tcc_live) {
+            json_object_set_new(tcc_obj, "owner", json_string("Scry.app"));
+            json_object_set(tcc_obj, "missing", json_object_get(host_tcc, "missing") ? json_object_get(host_tcc, "missing") : json_array());
+        }
         json_object_set_new(tcc_obj, "screen_capture", json_string(tcc_screen));
         json_object_set_new(tcc_obj, "post_event", json_string(tcc_post));
         json_object_set_new(tcc_obj, "listen_event", json_string(tcc_listen));
@@ -415,15 +433,25 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
         json_object_set_new(st_vm, "reason", json_string(glass_vm_reason));
         json_object_set_new(stages_obj, "glass/vm", st_vm);
 
-        json_t *st_host = json_object();
-        json_object_set_new(st_host, "status", json_string(glass_host_status));
-        json_object_set_new(st_host, "reason", json_string(glass_host_reason));
-        json_object_set_new(stages_obj, "glass/host", st_host);
+        const char *glass_keys[] = {"glass/host", "glass/local"};
+        for (size_t gi = 0; gi < 2; gi++) {
+            json_t *st_host = json_object();
+            json_object_set_new(st_host, "status", json_string(glass_host_status));
+            json_object_set_new(st_host, "reason", json_string(glass_host_reason));
+            json_object_set_new(st_host, "code", json_string(glass_host_code));
+            json_object_set_new(st_host, "recovery", json_string(glass_host_recovery));
+            json_object_set_new(stages_obj, glass_keys[gi], st_host);
+        }
 
         json_t *data_obj = json_object();
         json_object_set_new(data_obj, "host", host_obj);
         json_object_set_new(data_obj, "binaries", bins_obj);
         json_object_set_new(data_obj, "tcc", tcc_obj);
+        if (report.service) {
+            json_object_set(data_obj, "host_service", report.service);
+        } else {
+            json_object_set_new(data_obj, "host_service", json_pack("{s:b,s:s}", "queried", 0, "reason", glass_host_reason));
+        }
         json_object_set_new(data_obj, "daemon", daemon_obj);
         json_object_set_new(data_obj, "stages", stages_obj);
 
@@ -468,6 +496,7 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
             free(dumped);
         }
         json_decref(resp);
+        scry_cli_host_report_free(&report);
         return 0;
     }
 
@@ -478,13 +507,28 @@ int scry_cli_run_doctor(const ScryCliCommand *cmd) {
     printf("lib libscry_probe.dylib: %s\n", has_probe ? path_probe : "missing");
     printf("bin scry-glassd:         %s\n", has_glassd ? path_glassd : "missing");
     printf("bin scry-vmd:            %s\n", has_vmd ? path_vmd : "missing");
-    printf("tcc (%s): screen=%s post=%s listen=%s ax=%s\n", skip_fw ? "skipped" : "preflight", tcc_screen, tcc_post, tcc_listen, tcc_ax);
+    if (query_host) {
+        ScryCliLines lines = {0};
+        scry_cli_host_report_lines(&report, &lines);
+        for (size_t li = 0; li < lines.count; li++) {
+            printf("%s\n", lines.items[li]);
+        }
+        scry_cli_lines_free(&lines);
+    } else {
+        printf("host_service: not queried (SCRY_DOCTOR_NO_FRAMEWORKS=1)\n");
+        printf("tcc (skipped): screen=%s post=%s listen=%s ax=%s\n", tcc_screen, tcc_post, tcc_listen, tcc_ax);
+    }
     printf("daemon: %s (socket=%s)\n", daemon_reachable ? "reachable" : "not running", sock_path);
-    printf("stage layout:     %-11s (%s)\n", layout_status, layout_reason);
-    printf("stage glass/vm:   %-11s (%s)\n", glass_vm_status, glass_vm_reason);
-    printf("stage glass/host: %-11s (%s)\n", glass_host_status, glass_host_reason);
+    printf("stage layout:      %-11s (%s)\n", layout_status, layout_reason);
+    printf("stage glass/vm:    %-11s (%s)\n", glass_vm_status, glass_vm_reason);
+    printf("stage glass/host:  %-11s (%s)\n", glass_host_status, glass_host_reason);
+    printf("stage glass/local: %-11s (%s)\n", glass_host_status, glass_host_reason);
+    if (glass_host_recovery[0] != '\0') {
+        printf("recovery: %s\n", glass_host_recovery);
+    }
     printf("%s\n", stamp);
     printf("verified=[]\n");
     printf("unverified=[%s]\n", unver_str);
+    scry_cli_host_report_free(&report);
     return 0;
 }

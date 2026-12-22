@@ -583,10 +583,11 @@ static void test_tcc(void)
     CHECK_I64(scry_glass_format_tcc_error(all, buf, 0), -1);
     const char *act[] = {"click", "down", "up", "hover", "press", "type", "drag", "scroll", "resize", "modal"};
     for (size_t i = 0; i < sizeof(act) / sizeof(act[0]); i++) {
+        uint32_t ax = (!strcmp(act[i], "resize") || !strcmp(act[i], "modal")) ? SCRY_TCC_ACCESSIBILITY : 0;
         for (int a = 0; a < 2; a++) {
             ScryGlassAttachMode am = a ? SCRY_GLASS_ATTACH_GREYBOX : SCRY_GLASS_ATTACH_BLACKBOX;
-            CHECK_U64(scry_glass_required_tcc_for_op(SCRY_GLASS_MODE_HOST_LEASE, am, act[i]), SCRY_TCC_POST_EVENT | SCRY_TCC_LISTEN_EVENT);
-            CHECK_U64(scry_glass_required_tcc_for_op(SCRY_GLASS_MODE_VM_GUEST, am, act[i]), SCRY_TCC_POST_EVENT);
+            CHECK_U64(scry_glass_required_tcc_for_op(SCRY_GLASS_MODE_HOST_LEASE, am, act[i]), SCRY_TCC_POST_EVENT | SCRY_TCC_LISTEN_EVENT | ax);
+            CHECK_U64(scry_glass_required_tcc_for_op(SCRY_GLASS_MODE_VM_GUEST, am, act[i]), SCRY_TCC_POST_EVENT | ax);
         }
     }
     for (int m = 0; m < 2; m++) {
@@ -1182,7 +1183,7 @@ static void test_lease_ttl(void)
     CHECK_U64(l.state, SCRY_LEASE_EXPIRED);
     CHECK_I64(resume(&l, "alice", t + ttl + 5, 0, &e), -1);
     CHECK_STR(e.code, SCRY_GLASS_ERR_HOST_LEASE_EXPIRED);
-    CHECK(l.lock_fd >= 0);
+    CHECK_I64(l.lock_fd, -1);
     CHECK_I64(acquire(&l, "alice", true, t + ttl + 6, 100, &e), 0);
     CHECK_U64(l.state, SCRY_LEASE_ACTIVE);
     CHECK_U64(l.expires_ns, t + ttl + 6 + ttl);
@@ -1506,7 +1507,7 @@ static void *mock_thread(void *arg)
     if (fd < 0) return NULL;
     char hello[256];
     if (m->raw_hello) snprintf(hello, sizeof(hello), "%s", m->raw_hello);
-    else snprintf(hello, sizeof(hello), "{\"v\":1,\"type\":\"hello\",\"protocol\":\"%s\",\"pid\":%d,\"capabilities\":4095}", m->protocol ? m->protocol : SCRY_PROBE_PROTOCOL_NAME, (int)m->hello_pid);
+    else snprintf(hello, sizeof(hello), "{\"v\":1,\"type\":\"hello\",\"protocol\":\"%s\",\"pid\":%d,\"capabilities\":4095,\"offscreen\":false}", m->protocol ? m->protocol : SCRY_PROBE_PROTOCOL_NAME, (int)m->hello_pid);
     bool ok = mock_send(fd, hello);
     if (m->script == MOCK_MAIN) {
         char line[512];
@@ -1591,7 +1592,7 @@ static void test_bridge_live(void)
     ScryGlassProbeBridge b;
     scry_glass_bridge_init(&b);
     CHECK(!scry_glass_bridge_connected(&b));
-    json_t *none = scry_glass_bridge_call(&b, "see", NULL, 1, 100, code, sizeof(code), msg, sizeof(msg));
+    json_t *none = scry_glass_bridge_call(&b, "see", NULL, 1, 100, -1, code, sizeof(code), msg, sizeof(msg));
     CHECK(none == NULL);
     CHECK_STR(code, SCRY_GLASS_ERR_PROBE_BRIDGE);
     CHECK_HAS(msg, "not attached");
@@ -1599,21 +1600,21 @@ static void test_bridge_live(void)
     CHECK_I64(scry_glass_bridge_listen(&b, path, err, sizeof(err)), 0);
     struct stat st;
     CHECK(lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
-    CHECK_I64(scry_glass_bridge_service(&b, 0, 20, err, sizeof(err)), 0);
+    CHECK_I64(scry_glass_bridge_service(&b, 0, 20, -1, err, sizeof(err)), 0);
     int go[2];
     CHECK(pipe(go) == 0);
     Mock m;
     mock_init(&m, path, MOCK_MAIN, go[0]);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
-    CHECK_I64(scry_glass_bridge_service(&b, 0, 3000, err, sizeof(err)), 1);
+    CHECK_I64(scry_glass_bridge_service(&b, 0, 3000, -1, err, sizeof(err)), 1);
     CHECK(scry_glass_bridge_connected(&b));
     CHECK_I64(b.peer_pid, getpid());
     CHECK_I64(jint(b.hello, "pid"), getpid());
     Sink sink = {0};
     b.sink = sink_fn;
     b.sink_ctx = &sink;
-    json_t *data = scry_glass_bridge_call(&b, "see", NULL, 11, 3000, code, sizeof(code), msg, sizeof(msg));
+    json_t *data = scry_glass_bridge_call(&b, "see", NULL, 11, 3000, -1, code, sizeof(code), msg, sizeof(msg));
     CHECK(json_is_object(data));
     CHECK_I64(jint(data, "generation"), 5);
     CHECK(json_is_array(json_object_get(data, "elements")));
@@ -1628,11 +1629,11 @@ static void test_bridge_live(void)
     CHECK_STR(jstr(json_object_get(ev, "event"), "kind"), "ca.commit");
     json_decref(ev);
     json_t *params = json_pack("{s:s}", "action", "fire-next-timer");
-    data = scry_glass_bridge_call(&b, "clock", params, 12, 3000, code, sizeof(code), msg, sizeof(msg));
+    data = scry_glass_bridge_call(&b, "clock", params, 12, 3000, -1, code, sizeof(code), msg, sizeof(msg));
     CHECK(data == NULL);
     CHECK_STR(code, "CLOCK_DENIED");
     CHECK_STR(msg, "nope");
-    data = scry_glass_bridge_call(&b, "clock", params, 13, 3000, code, sizeof(code), msg, sizeof(msg));
+    data = scry_glass_bridge_call(&b, "clock", params, 13, 3000, -1, code, sizeof(code), msg, sizeof(msg));
     CHECK_I64(jint(data, "value"), 42);
     json_decref(data);
     json_decref(params);
@@ -1710,7 +1711,7 @@ static void test_bridge_live(void)
         m.raw_hello = rejects[i].raw;
         CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
         err[0] = '\0';
-        CHECK_I64(scry_glass_bridge_service(&b, rejects[i].expect, 3000, err, sizeof(err)), -EPROTO);
+        CHECK_I64(scry_glass_bridge_service(&b, rejects[i].expect, 3000, -1, err, sizeof(err)), -EPROTO);
         CHECK_HAS(err, "invalid libscry_probe hello");
         CHECK(!scry_glass_bridge_connected(&b));
         CHECK_I64(b.fd, -1);
@@ -1719,9 +1720,9 @@ static void test_bridge_live(void)
     }
     mock_init(&m, path, MOCK_SILENT, go[0]);
     CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
-    CHECK_I64(scry_glass_bridge_service(&b, getpid(), 3000, err, sizeof(err)), 1);
+    CHECK_I64(scry_glass_bridge_service(&b, getpid(), 3000, -1, err, sizeof(err)), 1);
     uint64_t t0 = now_ms();
-    data = scry_glass_bridge_call(&b, "see", NULL, 5, 150, code, sizeof(code), msg, sizeof(msg));
+    data = scry_glass_bridge_call(&b, "see", NULL, 5, 150, -1, code, sizeof(code), msg, sizeof(msg));
     CHECK(data == NULL);
     CHECK_STR(code, SCRY_GLASS_ERR_PROBE_BRIDGE);
     CHECK_HAS(msg, "timed out");
@@ -1733,8 +1734,8 @@ static void test_bridge_live(void)
     scry_glass_bridge_disconnect(&b);
     mock_init(&m, path, MOCK_DROP, -1);
     CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
-    CHECK_I64(scry_glass_bridge_service(&b, 0, 3000, err, sizeof(err)), 1);
-    data = scry_glass_bridge_call(&b, "see", NULL, 6, 3000, code, sizeof(code), msg, sizeof(msg));
+    CHECK_I64(scry_glass_bridge_service(&b, 0, 3000, -1, err, sizeof(err)), 1);
+    data = scry_glass_bridge_call(&b, "see", NULL, 6, 3000, -1, code, sizeof(code), msg, sizeof(msg));
     CHECK(data == NULL);
     CHECK_STR(code, SCRY_GLASS_ERR_PROBE_BRIDGE);
     CHECK_HAS(msg, "disconnected");
@@ -1810,6 +1811,502 @@ static void test_bridge_connect_mode(void)
     CHECK(lstat(reg, &st) == 0 && S_ISREG(st.st_mode));
 }
 
+static void test_lease_expiry_lock(void)
+{
+    char path[SCRY_MAX_PATH];
+    lease_path(path, sizeof(path), "expiry.lock");
+    ScryGlassLease a, b;
+    Err e;
+    const uint64_t t = 7 * 1000 * NS_MS;
+    scry_glass_lease_init(&a, path);
+    scry_glass_lease_init(&b, path);
+    CHECK_I64(acquire(&a, "alice", true, t, 100, &e), 0);
+    CHECK(a.lock_fd >= 0);
+    CHECK_I64(acquire(&b, "bob", true, t, 100, &e), -1);
+    CHECK_STR(e.code, SCRY_GLASS_ERR_HOST_LEASE_BUSY);
+    CHECK(!scry_glass_lease_expire_if_due(&a, t + 100 * NS_MS - 1));
+    CHECK_U64(a.state, SCRY_LEASE_ACTIVE);
+    CHECK(a.lock_fd >= 0);
+    CHECK(scry_glass_lease_expire_if_due(&a, t + 100 * NS_MS));
+    CHECK_U64(a.state, SCRY_LEASE_EXPIRED);
+    CHECK_I64(a.lock_fd, -1);
+    CHECK(!scry_glass_lease_expire_if_due(&a, t + 200 * NS_MS));
+    CHECK_I64(acquire(&b, "bob", true, t + 101 * NS_MS, 100, &e), 0);
+    CHECK_U64(b.state, SCRY_LEASE_ACTIVE);
+    scry_glass_lease_force_release(&b);
+    CHECK_I64(acquire(&a, "alice", true, t, 1000, &e), 0);
+    scry_glass_lease_clamp_expiry(&a, t + 2000 * NS_MS);
+    CHECK_U64(a.expires_ns, t + 1000 * NS_MS);
+    scry_glass_lease_clamp_expiry(&a, 0);
+    CHECK_U64(a.expires_ns, t + 1000 * NS_MS);
+    scry_glass_lease_clamp_expiry(&a, t + 250 * NS_MS);
+    CHECK_U64(a.expires_ns, t + 250 * NS_MS);
+    CHECK_U64(a.ttl_ns, 250 * NS_MS);
+    CHECK(scry_glass_lease_expire_if_due(&a, t + 250 * NS_MS));
+    CHECK_I64(a.lock_fd, -1);
+    scry_glass_lease_set_tap_status(&a, true, true, t);
+    CHECK_I64(actuate(&a, "alice", t + 260 * NS_MS, &e), -1);
+    CHECK_STR(e.code, SCRY_GLASS_ERR_HOST_LEASE_EXPIRED);
+    scry_glass_lease_force_release(&a);
+    CHECK_I64(acquire(&a, "alice", true, t, 100, &e), 0);
+    scry_glass_lease_set_tap_status(&a, true, true, t);
+    CHECK(!scry_glass_lease_on_hid_event(&a, 0, 0, getpid(), t + 100 * NS_MS));
+    CHECK_U64(a.state, SCRY_LEASE_EXPIRED);
+    CHECK_I64(a.lock_fd, -1);
+    CHECK_I64(acquire(&b, "bob", true, t + 100 * NS_MS, 100, &e), 0);
+    scry_glass_lease_force_release(&b);
+    scry_glass_lease_force_release(&a);
+}
+
+static void test_target_forbidden(void)
+{
+    const pid_t self = 4242;
+    const char *self_path = "/Applications/Scry.app/Contents/MacOS/ScryApp";
+    const char *app = "/Applications/Demo.app/Contents/MacOS/Demo";
+    CHECK(scry_glass_target_forbidden_reason(500, self, app, self_path, "com.example.demo", "io.griset.scry") == NULL);
+    CHECK(!scry_glass_target_is_forbidden(500, self, app, self_path, "com.example.demo", "io.griset.scry"));
+    CHECK_HAS(scry_glass_target_forbidden_reason(1, self, app, self_path, NULL, NULL), "greater than 1");
+    CHECK_HAS(scry_glass_target_forbidden_reason(0, self, app, self_path, NULL, NULL), "greater than 1");
+    CHECK_HAS(scry_glass_target_forbidden_reason(-5, self, app, self_path, NULL, NULL), "greater than 1");
+    CHECK_HAS(scry_glass_target_forbidden_reason(self, self, app, self_path, NULL, NULL), "host process itself");
+    CHECK_HAS(scry_glass_target_forbidden_reason(500, self, self_path, self_path, NULL, NULL), "host executable itself");
+    CHECK_HAS(scry_glass_target_forbidden_reason(500, self, NULL, self_path, NULL, NULL), "not canonical");
+    CHECK_HAS(scry_glass_target_forbidden_reason(500, self, "relative/Demo", self_path, NULL, NULL), "not canonical");
+    CHECK_HAS(scry_glass_target_forbidden_reason(500, self, app, self_path, "io.griset.scry", "io.griset.scry"), "bundle identifier");
+    CHECK_HAS(scry_glass_target_forbidden_reason(500, self, app, self_path, "io.griset.scry.helper", "io.griset.scry"), "host component");
+    CHECK(scry_glass_target_forbidden_reason(500, self, app, self_path, "io.griset.scryx", "io.griset.scry") == NULL);
+    const char *bundles[] = {"com.apple.loginwindow", "com.apple.SecurityAgent", "com.apple.UserNotificationCenter",
+                             "com.apple.systempreferences", "com.apple.controlcenter", "com.apple.dock", "com.apple.WindowServer"};
+    for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
+        CHECK_HAS(scry_glass_target_forbidden_reason(500, self, app, self_path, bundles[i], NULL), "protected system UI bundle");
+        CHECK(scry_glass_target_is_forbidden(500, self, app, self_path, bundles[i], "io.griset.scry"));
+    }
+    const char *paths[] = {"/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow",
+                           "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+                           "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+                           "/System/Applications/System Settings.app/Contents/MacOS/System Settings",
+                           "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent",
+                           "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        CHECK_HAS(scry_glass_target_path_forbidden_reason(paths[i], self_path), "protected system UI process");
+    }
+    CHECK(scry_glass_target_path_forbidden_reason("/Applications/Dock", self_path) == NULL);
+    CHECK(scry_glass_target_path_forbidden_reason("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", self_path) == NULL);
+    CHECK(scry_glass_target_path_forbidden_reason(app, NULL) == NULL);
+    CHECK(scry_glass_target_path_forbidden_reason(app, "") == NULL);
+}
+
+static void test_embedded_allowlist(void)
+{
+    const char *allowed[] = {"ping", "see", "look", "film", "click", "down", "up", "hover", "press", "type",
+                             "drag", "scroll", "resize", "modal", "clock", "metrics", "lease.status", "lease.resume", "lease.release", "quit"};
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) CHECK(scry_glass_embedded_op_allowed(allowed[i]));
+    const char *denied[] = {"attach", "doctor", "lease.acquire", "lease.unknown", "session.begin_reload", "shell", "", "PING", "see ", "lease"};
+    for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) CHECK(!scry_glass_embedded_op_allowed(denied[i]));
+    CHECK(!scry_glass_embedded_op_allowed(NULL));
+}
+
+static void test_sandbox_match(void)
+{
+    char err[256];
+    const char *none[] = {NULL, "", "none", "off"};
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        CHECK(!scry_glass_sandbox_mode_requires_probe(none[i]));
+        CHECK(scry_glass_sandbox_hello_matches(none[i], NULL, false, err, sizeof(err)));
+        CHECK(scry_glass_sandbox_hello_matches(none[i], "deny", true, err, sizeof(err)));
+    }
+    CHECK(scry_glass_sandbox_mode_requires_probe("deny-default"));
+    CHECK(scry_glass_sandbox_mode_requires_probe("deny"));
+    CHECK(scry_glass_sandbox_mode_requires_probe("observe"));
+    CHECK(scry_glass_sandbox_mode_requires_probe("record"));
+    CHECK(!scry_glass_sandbox_mode_requires_probe("bogus"));
+    CHECK(scry_glass_sandbox_hello_matches("deny-default", "deny", true, err, sizeof(err)));
+    CHECK(scry_glass_sandbox_hello_matches("deny", "deny", true, err, sizeof(err)));
+    CHECK(scry_glass_sandbox_hello_matches("observe", "record", true, err, sizeof(err)));
+    CHECK(!scry_glass_sandbox_hello_matches("deny-default", "deny", false, err, sizeof(err)));
+    CHECK_HAS(err, "posix_interpose");
+    CHECK(!scry_glass_sandbox_hello_matches("deny-default", "record", true, err, sizeof(err)));
+    CHECK_HAS(err, "sandbox=record");
+    CHECK(!scry_glass_sandbox_hello_matches("deny-default", "off", true, err, sizeof(err)));
+    CHECK(!scry_glass_sandbox_hello_matches("observe", NULL, true, err, sizeof(err)));
+    CHECK_HAS(err, "(missing)");
+    CHECK(!scry_glass_sandbox_hello_matches("observe", "deny", true, err, sizeof(err)));
+    CHECK(!scry_glass_sandbox_hello_matches("bogus", "deny", true, err, sizeof(err)));
+    CHECK_HAS(err, "unknown requested sandbox mode");
+}
+
+static ScryGlassHostReadiness ready_host(void)
+{
+    ScryGlassHostReadiness r;
+    memset(&r, 0, sizeof(r));
+    r.accessibility = r.screen_recording = r.post_event = r.listen_event = r.probed = true;
+    r.display_online = r.display_active = true;
+    r.display_id = 1;
+    r.gui_available = r.on_console = r.login_done = r.uid_matches = true;
+    r.screen_locked = 0;
+    return r;
+}
+
+static void test_readiness_classify(void)
+{
+    ScryGlassReadinessVerdict v;
+    ScryGlassHostReadiness r = ready_host();
+    scry_glass_readiness_classify(&r, &v);
+    CHECK(v.ready && v.permissions_ready && v.availability_ready && v.lock_state_verified);
+    CHECK_U64(v.blocker_mask, 0);
+    CHECK_U64(v.blocker_count, 0);
+    CHECK_U64(v.gap_count, 0);
+    CHECK_STR(v.screen_locked, "unlocked");
+    CHECK(v.permissions_code == NULL && v.availability_code == NULL);
+    r.screen_locked = -1;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK(v.ready);
+    CHECK(!v.lock_state_verified);
+    CHECK_STR(v.screen_locked, "unknown");
+    CHECK_U64(v.gap_count, 1);
+    CHECK_HAS(v.gaps[0], "CGSSessionScreenIsLocked");
+    r = ready_host();
+    r.screen_locked = 1;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK(!v.ready && v.permissions_ready && !v.availability_ready);
+    CHECK_U64(v.blocker_mask, SCRY_READINESS_SCREEN_LOCKED);
+    CHECK_STR(v.availability_code, SCRY_GLASS_ERR_HOST_SESSION_LOCKED);
+    CHECK_STR(v.screen_locked, "locked");
+    r = ready_host();
+    r.accessibility = false;
+    r.listen_event = false;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK(!v.ready && !v.permissions_ready && v.availability_ready);
+    CHECK_U64(v.blocker_mask, SCRY_READINESS_ACCESSIBILITY | SCRY_READINESS_LISTEN_EVENT);
+    CHECK_U64(v.blocker_count, 2);
+    CHECK_STR(v.permissions_code, "TCC_PREFLIGHT_DENIED");
+    CHECK_STR(v.blockers[0].dimension, "permissions");
+    CHECK(v.availability_code == NULL);
+    r = ready_host();
+    r.display_online = false;
+    r.display_asleep = true;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK(!v.availability_ready && v.permissions_ready);
+    CHECK_U64(v.blocker_mask, SCRY_READINESS_DISPLAY_OFFLINE | SCRY_READINESS_DISPLAY_ASLEEP);
+    CHECK_STR(v.availability_code, SCRY_GLASS_ERR_HOST_DISPLAY_UNAVAILABLE);
+    r = ready_host();
+    r.display_active = false;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK_U64(v.blocker_mask, SCRY_READINESS_DISPLAY_INACTIVE);
+    r = ready_host();
+    r.on_console = false;
+    r.login_done = false;
+    r.uid_matches = false;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK_U64(v.blocker_mask, SCRY_READINESS_OFF_CONSOLE | SCRY_READINESS_LOGIN_INCOMPLETE | SCRY_READINESS_UID_MISMATCH);
+    CHECK_STR(v.availability_code, SCRY_GLASS_ERR_HOST_SESSION_LOCKED);
+    CHECK_STR(v.blockers[0].dimension, "availability");
+    r = ready_host();
+    r.gui_available = false;
+    r.on_console = false;
+    scry_glass_readiness_classify(&r, &v);
+    CHECK_U64(v.blocker_mask, SCRY_READINESS_NO_GUI_SESSION);
+    scry_glass_readiness_classify(NULL, &v);
+    CHECK(!v.ready && !v.permissions_ready && !v.availability_ready);
+    CHECK(v.blocker_mask & SCRY_READINESS_TCC_NOT_PROBED);
+    CHECK(v.blocker_mask & SCRY_READINESS_NO_GUI_SESSION);
+    CHECK(v.blocker_mask & SCRY_READINESS_DISPLAY_OFFLINE);
+    CHECK(!(v.blocker_mask & SCRY_READINESS_SCREEN_LOCKED));
+    CHECK(!v.lock_state_verified);
+    CHECK(v.blocker_count <= SCRY_READINESS_MAX_BLOCKERS);
+    CHECK_STR(v.permissions_code, "TCC_PREFLIGHT_DENIED");
+}
+
+static void test_host_dirs(void)
+{
+    char out[SCRY_MAX_PATH], err[256] = "";
+    CHECK_I64(scry_glass_host_select_dir("/Users/k", "/var/folders/xy/T", out, sizeof(out)), 0);
+    CHECK_STR(out, "/Users/k/Library/Application Support/Scry");
+    CHECK_I64(scry_glass_host_select_dir("/Users/k/", "/var/folders/xy/T", out, sizeof(out)), 0);
+    CHECK_STR(out, "/Users/k/Library/Application Support/Scry");
+    char home[128];
+    memset(home, 'h', sizeof(home) - 1);
+    home[0] = '/';
+    home[sizeof(home) - 1] = '\0';
+    CHECK_I64(scry_glass_host_select_dir(home, "/var/folders/xy/T/", out, sizeof(out)), 1);
+    CHECK_STR(out, "/var/folders/xy/T/scry-host");
+    size_t limit = SCRY_GLASS_HOST_SUN_PATH_CAP - SCRY_GLASS_HOST_PROBE_SUFFIX_BYTES - 1 - strlen("/" SCRY_GLASS_HOST_APP_SUPPORT_SUBDIR);
+    char edge[128];
+    memset(edge, 'e', limit);
+    edge[0] = '/';
+    edge[limit] = '\0';
+    CHECK_I64(scry_glass_host_select_dir(edge, "/tmp", out, sizeof(out)), 0);
+    CHECK_U64(strlen(out) + SCRY_GLASS_HOST_PROBE_SUFFIX_BYTES, SCRY_GLASS_HOST_SUN_PATH_CAP - 1);
+    edge[limit] = 'e';
+    edge[limit + 1] = '\0';
+    CHECK_I64(scry_glass_host_select_dir(edge, "/tmp", out, sizeof(out)), 1);
+    CHECK_I64(scry_glass_host_select_dir(NULL, "/tmp", out, sizeof(out)), 1);
+    CHECK_I64(scry_glass_host_select_dir("relative", "/tmp", out, sizeof(out)), 1);
+    CHECK_I64(scry_glass_host_select_dir(home, home, out, sizeof(out)), -ENAMETOOLONG);
+    CHECK_I64(scry_glass_host_select_dir(home, NULL, out, sizeof(out)), -ENAMETOOLONG);
+    CHECK_I64(scry_glass_host_select_dir("/Users/k", "/tmp", out, 8), -ENAMETOOLONG);
+    CHECK_I64(scry_glass_host_select_dir("/Users/k", "/tmp", NULL, 0), -EINVAL);
+    char runtime[SCRY_MAX_PATH], dir[SCRY_MAX_PATH], sock[SCRY_MAX_PATH], dir2[SCRY_MAX_PATH], sock2[SCRY_MAX_PATH];
+    tmp_path(runtime, sizeof(runtime), "rt/nested");
+    CHECK_I64(scry_glass_host_create_probe_dir(runtime, dir, sizeof(dir), sock, sizeof(sock), err, sizeof(err)), 0);
+    struct stat st;
+    CHECK(lstat(runtime, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700 && st.st_uid == geteuid());
+    CHECK(lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    CHECK(strlen(sock) < SCRY_GLASS_HOST_SUN_PATH_CAP);
+    CHECK_U64(strlen(sock), strlen(runtime) + 1 + strlen(SCRY_GLASS_HOST_PROBE_PARENT) + 1 + SCRY_GLASS_HOST_PROBE_TOKEN_HEX + 1 + strlen(SCRY_GLASS_HOST_PROBE_SOCKET_NAME));
+    CHECK(strncmp(sock, dir, strlen(dir)) == 0);
+    CHECK_I64(scry_glass_host_create_probe_dir(runtime, dir2, sizeof(dir2), sock2, sizeof(sock2), err, sizeof(err)), 0);
+    CHECK(strcmp(dir, dir2) != 0);
+    int lfd = scry_glass_listen_unix(sock, err, sizeof(err));
+    CHECK(lfd >= 0);
+    if (lfd >= 0) close(lfd);
+    CHECK_I64(scry_glass_host_cleanup_probe_dir(dir, sock), 0);
+    CHECK(lstat(sock, &st) != 0 && errno == ENOENT);
+    CHECK(lstat(dir, &st) != 0 && errno == ENOENT);
+    CHECK_I64(scry_glass_host_cleanup_probe_dir(dir, sock), 0);
+    char regular[SCRY_MAX_PATH];
+    snprintf(regular, sizeof(regular), "%s/%s", dir2, SCRY_GLASS_HOST_PROBE_SOCKET_NAME);
+    int fd = open(regular, O_CREAT | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    if (fd >= 0) close(fd);
+    CHECK_I64(scry_glass_host_cleanup_probe_dir(dir2, regular), -EPERM);
+    CHECK(lstat(regular, &st) == 0 && S_ISREG(st.st_mode));
+    unlink(regular);
+    CHECK_I64(scry_glass_host_cleanup_probe_dir(dir2, NULL), 0);
+    char link_rt[SCRY_MAX_PATH];
+    tmp_path(link_rt, sizeof(link_rt), "rt-link");
+    CHECK(symlink(runtime, link_rt) == 0);
+    CHECK(scry_glass_host_ensure_private_dir(link_rt, err, sizeof(err)) < 0);
+    CHECK(scry_glass_host_create_probe_dir(link_rt, dir, sizeof(dir), sock, sizeof(sock), err, sizeof(err)) < 0);
+    unlink(link_rt);
+    CHECK(chmod(runtime, 0755) == 0);
+    CHECK_I64(scry_glass_host_ensure_private_dir(runtime, err, sizeof(err)), 0);
+    CHECK(lstat(runtime, &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK_I64(scry_glass_host_create_probe_dir(runtime, dir, 4, sock, sizeof(sock), err, sizeof(err)), -ENAMETOOLONG);
+    char longrt[SCRY_MAX_PATH];
+    tmp_path(longrt, sizeof(longrt), "rt-long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    CHECK_I64(scry_glass_host_create_probe_dir(longrt, dir, sizeof(dir), sock, sizeof(sock), err, sizeof(err)), -ENAMETOOLONG);
+    CHECK_HAS(err, "sockaddr_un");
+    rmdir(longrt);
+}
+
+static void test_atomic_at(void)
+{
+    char root[SCRY_MAX_PATH], err[256] = "";
+    tmp_path(root, sizeof(root), "evidence");
+    CHECK_I64(scry_glass_open_evidence_dir(root, err, sizeof(err)), -ENOENT);
+    CHECK_HAS(err, "open evidence dir");
+    CHECK_I64(scry_glass_open_evidence_dir("relative", err, sizeof(err)), -EINVAL);
+    CHECK(mkdir(root, 0700) == 0);
+    char link[SCRY_MAX_PATH];
+    tmp_path(link, sizeof(link), "evidence-link");
+    CHECK(symlink(root, link) == 0);
+    CHECK(scry_glass_open_evidence_dir(link, err, sizeof(err)) < 0);
+    int dfd = scry_glass_open_evidence_dir(root, err, sizeof(err));
+    CHECK(dfd >= 0);
+    CHECK_I64(scry_glass_write_file_atomic_at(dfd, "a.txt", "hello", 5), 0);
+    char path[SCRY_MAX_PATH];
+    snprintf(path, sizeof(path), "%s/a.txt", root);
+    size_t len = 0;
+    char *body = read_file(path, &len);
+    CHECK_STR(body, "hello");
+    free(body);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK_I64(scry_glass_write_file_atomic_at(dfd, "a.txt", "bye", 3), 0);
+    body = read_file(path, &len);
+    CHECK_STR(body, "bye");
+    free(body);
+    CHECK_I64(scry_glass_write_file_atomic_at(dfd, "../escape", "x", 1), -EINVAL);
+    CHECK_I64(scry_glass_write_file_atomic_at(dfd, "a/b", "x", 1), -EINVAL);
+    CHECK_I64(scry_glass_write_file_atomic_at(dfd, "", "x", 1), -EINVAL);
+    CHECK_I64(scry_glass_write_file_atomic_at(-1, "a.txt", "x", 1), -EINVAL);
+    int sub = scry_glass_open_private_dir_at(dfd, "film-1", true);
+    CHECK(sub >= 0);
+    char subpath[SCRY_MAX_PATH];
+    snprintf(subpath, sizeof(subpath), "%s/film-1", root);
+    CHECK(lstat(subpath, &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK_I64(scry_glass_open_private_dir_at(dfd, "missing", false), -ENOENT);
+    CHECK_I64(scry_glass_open_private_dir_at(dfd, "..", true), -EINVAL);
+    char target[SCRY_MAX_PATH], lnk[SCRY_MAX_PATH];
+    tmp_path(target, sizeof(target), "outside");
+    CHECK(mkdir(target, 0700) == 0);
+    snprintf(lnk, sizeof(lnk), "%s/linked", root);
+    CHECK(symlink(target, lnk) == 0);
+    CHECK(scry_glass_open_private_dir_at(dfd, "linked", false) < 0);
+    CHECK(scry_glass_write_file_atomic_at(dfd, "linked", "x", 1) == 0);
+    CHECK(lstat(lnk, &st) == 0 && S_ISREG(st.st_mode));
+    ScryGlassFrameRecord fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.width = 10;
+    fr.height = 10;
+    fr.backing_scale = 2.0;
+    snprintf(fr.path, sizeof(fr.path), "frame-0.png");
+    ScryGlassFilmManifest m = {.action_id = 9, .nominal_hz = 60, .backing_scale = 2.0, .frame_count = 1, .frames = &fr};
+    if (sub >= 0) {
+        CHECK_I64(scry_glass_manifest_write_at(&m, sub, "manifest.json"), 0);
+        char mp[SCRY_MAX_PATH];
+        snprintf(mp, sizeof(mp), "%s/manifest.json", subpath);
+        body = read_file(mp, &len);
+        json_t *j = body ? json_loads(body, 0, NULL) : NULL;
+        CHECK_I64(jint(j, "action_id"), 9);
+        CHECK_I64(jint(j, "frame_count"), 1);
+        json_decref(j);
+        free(body);
+        close(sub);
+    }
+    DIR *dir = opendir(root);
+    struct dirent *ent;
+    int temps = 0;
+    while (dir && (ent = readdir(dir)) != NULL) {
+        if (strstr(ent->d_name, ".tmp-")) temps++;
+    }
+    if (dir) closedir(dir);
+    CHECK_I64(temps, 0);
+    if (dfd >= 0) close(dfd);
+    unlink(link);
+}
+
+static void test_peek_line(void)
+{
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    int fl = fcntl(sv[0], F_GETFL);
+    CHECK(fcntl(sv[0], F_SETFL, fl | O_NONBLOCK) == 0);
+    char *line = NULL;
+    size_t len = 0;
+    CHECK_I64(scry_glass_peek_line(sv[0], 1024, &line, &len), -EAGAIN);
+    CHECK(write(sv[1], "{\"op\":\"see\"", 11) == 11);
+    CHECK_I64(scry_glass_peek_line(sv[0], 1024, &line, &len), -EAGAIN);
+    CHECK(write(sv[1], "}\n{\"op\":\"session.begin_reload\"}\n", 32) == 32);
+    CHECK_I64(scry_glass_peek_line(sv[0], 1024, &line, &len), 1);
+    CHECK_U64(len, 12);
+    CHECK_STR(line, "{\"op\":\"see\"}");
+    free(line);
+    CHECK_I64(scry_glass_peek_line(sv[0], 1024, &line, &len), 1);
+    CHECK_STR(line, "{\"op\":\"see\"}");
+    free(line);
+    CHECK_I64(scry_glass_consume_bytes(sv[0], len + 1), 0);
+    CHECK_I64(scry_glass_peek_line(sv[0], 1024, &line, &len), 1);
+    CHECK_STR(line, "{\"op\":\"session.begin_reload\"}");
+    free(line);
+    char rest[64] = "";
+    ssize_t n = read(sv[0], rest, sizeof(rest) - 1);
+    CHECK_I64(n, 30);
+    char big[300];
+    memset(big, 'x', sizeof(big));
+    CHECK(write(sv[1], big, sizeof(big)) == (ssize_t)sizeof(big));
+    CHECK_I64(scry_glass_peek_line(sv[0], 128, &line, &len), -E2BIG);
+    CHECK_I64(scry_glass_peek_line(sv[0], 4096, &line, &len), -EAGAIN);
+    CHECK_I64(scry_glass_consume_bytes(sv[0], sizeof(big)), 0);
+    close(sv[1]);
+    CHECK_I64(scry_glass_peek_line(sv[0], 1024, &line, &len), 0);
+    close(sv[0]);
+}
+
+static void test_bridge_strict(void)
+{
+    char path[SCRY_MAX_PATH], err[256] = "", code[64], msg[256];
+    tmp_path(path, sizeof(path), "strict.sock");
+    ScryGlassProbeBridge b;
+    scry_glass_bridge_init(&b);
+    CHECK_I64(scry_glass_bridge_listen(&b, path, err, sizeof(err)), 0);
+    char hello[256];
+    Mock m;
+    pthread_t th;
+    snprintf(hello, sizeof(hello), "{\"v\":1,\"type\":\"hello\",\"pid\":%d}", (int)getpid());
+    mock_init(&m, path, MOCK_HELLO_ONLY, -1);
+    m.raw_hello = hello;
+    CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
+    CHECK_I64(scry_glass_bridge_service(&b, getpid(), 3000, -1, err, sizeof(err)), -EPROTO);
+    CHECK_HAS(err, "explicit offscreen=false");
+    CHECK(!scry_glass_bridge_connected(&b));
+    pthread_join(th, NULL);
+    mock_free(&m);
+    snprintf(hello, sizeof(hello), "{\"v\":1,\"type\":\"hello\",\"pid\":%d,\"offscreen\":0}", (int)getpid());
+    mock_init(&m, path, MOCK_HELLO_ONLY, -1);
+    m.raw_hello = hello;
+    CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
+    CHECK_I64(scry_glass_bridge_service(&b, getpid(), 3000, -1, err, sizeof(err)), -EPROTO);
+    CHECK_HAS(err, "explicit offscreen=false");
+    pthread_join(th, NULL);
+    mock_free(&m);
+    struct {
+        const char *expect;
+        const char *sandbox;
+        const char *interpose;
+        int rc;
+        const char *needle;
+    } cases[] = {
+        {"deny-default", "deny", "true", 1, NULL},
+        {"deny-default", "deny", "false", -EPROTO, "posix_interpose"},
+        {"deny-default", "record", "true", -EPROTO, "sandbox mismatch"},
+        {"deny-default", NULL, "true", -EPROTO, "(missing)"},
+        {"observe", "record", "true", 1, NULL},
+        {"observe", "off", "true", -EPROTO, "sandbox mismatch"},
+        {"none", "off", "false", 1, NULL},
+        {"", "deny", "false", 1, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (cases[i].sandbox) {
+            snprintf(hello, sizeof(hello), "{\"v\":1,\"type\":\"hello\",\"pid\":%d,\"offscreen\":false,\"sandbox\":\"%s\",\"posix_interpose\":%s}",
+                     (int)getpid(), cases[i].sandbox, cases[i].interpose);
+        } else {
+            snprintf(hello, sizeof(hello), "{\"v\":1,\"type\":\"hello\",\"pid\":%d,\"offscreen\":false,\"posix_interpose\":%s}", (int)getpid(),
+                     cases[i].interpose);
+        }
+        scry_glass_bridge_expect_sandbox(&b, cases[i].expect);
+        mock_init(&m, path, MOCK_HELLO_ONLY, -1);
+        m.raw_hello = hello;
+        CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
+        err[0] = '\0';
+        CHECK_I64(scry_glass_bridge_service(&b, getpid(), 3000, -1, err, sizeof(err)), cases[i].rc);
+        if (cases[i].needle) CHECK_HAS(err, cases[i].needle);
+        CHECK(scry_glass_bridge_connected(&b) == (cases[i].rc == 1));
+        if (cases[i].rc == 1) {
+            json_t *st = scry_glass_bridge_status_json(&b);
+            bool enforced = scry_glass_sandbox_mode_requires_probe(cases[i].expect);
+            CHECK(json_is_true(json_object_get(st, "sandbox_enforced")) == enforced);
+            CHECK(b.sandbox_enforced == enforced);
+            CHECK(b.posix_interpose == !strcmp(cases[i].interpose, "true"));
+            CHECK_STR(jstr(st, "sandbox"), cases[i].sandbox);
+            json_decref(st);
+            scry_glass_bridge_disconnect(&b);
+        }
+        pthread_join(th, NULL);
+        mock_free(&m);
+    }
+    scry_glass_bridge_expect_sandbox(&b, "");
+    int cancel[2];
+    CHECK(pipe(cancel) == 0);
+    CHECK(write(cancel[1], "c", 1) == 1);
+    uint64_t t0 = now_ms();
+    CHECK_I64(scry_glass_bridge_service(&b, getpid(), 5000, cancel[0], err, sizeof(err)), -ECANCELED);
+    CHECK(now_ms() - t0 < 1000);
+    char c;
+    CHECK(read(cancel[0], &c, 1) == 1);
+    int go[2];
+    CHECK(pipe(go) == 0);
+    mock_init(&m, path, MOCK_SILENT, go[0]);
+    CHECK(pthread_create(&th, NULL, mock_thread, &m) == 0);
+    CHECK_I64(scry_glass_bridge_service(&b, getpid(), 3000, cancel[0], err, sizeof(err)), 1);
+    CHECK(write(cancel[1], "c", 1) == 1);
+    t0 = now_ms();
+    json_t *data = scry_glass_bridge_call(&b, "see", NULL, 3, 5000, cancel[0], code, sizeof(code), msg, sizeof(msg));
+    CHECK(data == NULL);
+    CHECK_STR(code, SCRY_GLASS_ERR_CANCELLED);
+    CHECK(now_ms() - t0 < 1000);
+    json_decref(data);
+    CHECK(write(go[1], "g", 1) == 1);
+    pthread_join(th, NULL);
+    mock_free(&m);
+    scry_glass_bridge_close(&b);
+    close(cancel[0]);
+    close(cancel[1]);
+    close(go[0]);
+    close(go[1]);
+}
+
 typedef struct {
     const char *name;
     void (*fn)(void);
@@ -1852,6 +2349,15 @@ int main(int argc, char **argv)
         {"linebuf", test_linebuf},
         {"bridge_live", test_bridge_live},
         {"bridge_connect_mode", test_bridge_connect_mode},
+        {"lease_expiry_lock", test_lease_expiry_lock},
+        {"target_forbidden", test_target_forbidden},
+        {"embedded_allowlist", test_embedded_allowlist},
+        {"sandbox_match", test_sandbox_match},
+        {"readiness_classify", test_readiness_classify},
+        {"host_dirs", test_host_dirs},
+        {"atomic_at", test_atomic_at},
+        {"peek_line", test_peek_line},
+        {"bridge_strict", test_bridge_strict},
     };
     size_t n = sizeof(cases) / sizeof(cases[0]);
     for (size_t i = 0; i < n; i++) {

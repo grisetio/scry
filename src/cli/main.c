@@ -4,10 +4,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -112,9 +114,15 @@ static int spawn_and_connect_daemon(
     bool pass_explicit_socket,
     char *err_buf,
     size_t err_size) {
+    ScryPeerIdentity self;
+    bool have_self = scry_peer_inspect_self(&self) == 0;
     char daemon_bin[SCRY_MAX_PATH];
-    if (scry_cli_find_artifact(SCRY_ENV_DAEMON_BIN, "scryd", true, false, daemon_bin, sizeof(daemon_bin)) != 0) {
-        snprintf(err_buf, err_size, "could not locate scryd binary (set %s or place scryd alongside scry / in PATH)", SCRY_ENV_DAEMON_BIN);
+    if (scry_cli_resolve_daemon(have_self ? &self : NULL, false, daemon_bin, sizeof(daemon_bin)) != 0) {
+        if (have_self && !self.is_adhoc) {
+            snprintf(err_buf, err_size, "could not locate sibling scryd beside this Team-signed scry");
+        } else {
+            snprintf(err_buf, err_size, "could not locate scryd binary (set %s or place scryd alongside scry / in PATH)", SCRY_ENV_DAEMON_BIN);
+        }
         return -1;
     }
     if (scry_ipc_mkdir_p(state_dir, 0700) != 0) {
@@ -205,6 +213,85 @@ static int spawn_and_connect_daemon(
     }
 }
 
+static bool read_token_fd(int fd, char *out, size_t cap, char *err, size_t err_size) {
+    size_t len = 0;
+    bool ok = true;
+    for (;;) {
+        char ch;
+        ssize_t n = read(fd, &ch, 1);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            snprintf(err, err_size, "cannot read --auth-token-fd %d: %s", fd, strerror(errno));
+            ok = false;
+            break;
+        }
+        if (n == 0 || ch == '\n') {
+            break;
+        }
+        if (len + 1 >= cap) {
+            snprintf(err, err_size, "token on --auth-token-fd %d is too long", fd);
+            ok = false;
+            break;
+        }
+        out[len++] = ch;
+    }
+    close(fd);
+    while (len > 0 && out[len - 1] == '\r') {
+        len--;
+    }
+    out[len] = '\0';
+    if (ok && !scry_secret_valid(out)) {
+        snprintf(err, err_size, "token on --auth-token-fd %d is empty or has invalid characters", fd);
+        ok = false;
+    }
+    if (!ok) {
+        scry_secret_zero(out, cap);
+    }
+    return ok;
+}
+
+static bool takes_token(const char *cmd) {
+    return strcmp(cmd, "open") == 0 || strcmp(cmd, "stage") == 0 || strcmp(cmd, "reload") == 0 ||
+           strcmp(cmd, "verify") == 0 || strcmp(cmd, "do") == 0;
+}
+
+static bool verify_daemon_peer(int fd, char *err, size_t err_size) {
+    ScryPeerIdentity self, peer;
+    char reason[SCRY_HOST_MSG_CAP] = "";
+    const char *recovery = "run `scry shutdown`, then re-run with the scry that ships beside the intended scryd";
+    if (scry_peer_inspect_self(&self) != 0 || scry_peer_inspect_fd(fd, &peer) != 0) {
+        snprintf(err, err_size, "cannot inspect the process serving the scryd socket; %s", recovery);
+        return false;
+    }
+    if (!scry_peer_same_session(&peer, &self, reason, sizeof(reason))) {
+        snprintf(err, err_size, "scryd socket peer is untrusted: %s; %s", reason, recovery);
+        return false;
+    }
+    if (!self.is_adhoc) {
+        char prefix[SCRY_MAX_ID], expected[SCRY_MAX_ID + 8];
+        if (!scry_bundle_prefix(&self, "scry", prefix, sizeof(prefix)) ||
+            snprintf(expected, sizeof(expected), "%s.scryd", prefix) >= (int)sizeof(expected) ||
+            !scry_peer_matches_signed(&peer, expected, self.team_id, reason, sizeof(reason))) {
+            snprintf(err, err_size, "scryd (%s) does not match this Team-signed scry: %s; %s", peer.path,
+                     reason[0] ? reason : "identifier mismatch", recovery);
+            return false;
+        }
+    }
+    char canon[SCRY_MAX_PATH];
+    if (scry_cli_resolve_daemon(&self, false, canon, sizeof(canon)) != 0) {
+        snprintf(err, err_size, "cannot resolve the scryd that belongs to this scry; %s", recovery);
+        return false;
+    }
+    if (!peer.signature_valid || strcmp(peer.path, canon) != 0) {
+        snprintf(err, err_size, "scryd socket is served by %s (pid %d, signature %s), expected %s; %s", peer.path,
+                 (int)peer.pid, peer.signature_valid ? "valid" : "invalid", canon, recovery);
+        return false;
+    }
+    return true;
+}
+
 static int rpc_timeout_ms_for_cmd(const char *cmd) {
     if (!cmd) {
         return 30000;
@@ -226,6 +313,20 @@ static int rpc_timeout_ms_for_cmd(const char *cmd) {
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
+    char token[SCRY_HOST_TOKEN_CAP];
+    token[0] = '\0';
+    bool env_token_bad = false;
+    const char *env_token = getenv(SCRY_ENV_GLASS_AUTH_TOKEN);
+    if (env_token && env_token[0] != '\0') {
+        if (scry_secret_valid(env_token) && strlen(env_token) < sizeof(token)) {
+            memcpy(token, env_token, strlen(env_token) + 1);
+        } else {
+            env_token_bad = true;
+        }
+        scry_secret_zero((char *)env_token, strlen(env_token));
+    }
+    unsetenv(SCRY_ENV_GLASS_AUTH_TOKEN);
+
     ScryCliCommand cmd;
     char err_buf[512];
     err_buf[0] = '\0';
@@ -237,16 +338,48 @@ int main(int argc, char **argv) {
     }
 
     if (cmd.show_help) {
+        scry_secret_zero(token, sizeof(token));
         scry_cli_print_usage();
         scry_cli_command_free(&cmd);
         return 0;
     }
 
-    if (cmd.is_local_doctor) {
-        int rc = scry_cli_run_doctor(&cmd);
+    if (cmd.show_version) {
+        scry_secret_zero(token, sizeof(token));
+        printf("scry %s\n", SCRY_APP_VERSION);
+        scry_cli_command_free(&cmd);
+        return 0;
+    }
+
+    if (cmd.is_local_doctor || cmd.is_local_host) {
+        scry_secret_zero(token, sizeof(token));
+        int rc = cmd.is_local_doctor ? scry_cli_run_doctor(&cmd) : scry_cli_run_host(&cmd);
         scry_cli_command_free(&cmd);
         return rc;
     }
+
+    json_t *token_fd = json_object_get(cmd.args, "auth_token_fd");
+    if (token_fd) {
+        int fd_num = (int)json_integer_value(token_fd);
+        json_object_del(cmd.args, "auth_token_fd");
+        scry_secret_zero(token, sizeof(token));
+        env_token_bad = false;
+        if (!read_token_fd(fd_num, token, sizeof(token), err_buf, sizeof(err_buf))) {
+            emit_cli_error(cmd.json_output, "CLI_USAGE", err_buf);
+            scry_cli_command_free(&cmd);
+            return 2;
+        }
+    }
+    if (!takes_token(cmd.cmd)) {
+        scry_secret_zero(token, sizeof(token));
+        env_token_bad = false;
+    }
+    if (env_token_bad) {
+        emit_cli_error(cmd.json_output, "CLI_USAGE", SCRY_ENV_GLASS_AUTH_TOKEN " has invalid characters or length");
+        scry_cli_command_free(&cmd);
+        return 2;
+    }
+    bool has_token = token[0] != '\0';
 
     char resolved_state_dir[SCRY_MAX_PATH];
     if (scry_ipc_resolve_state_dir(
@@ -312,6 +445,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (strcmp(cmd.cmd, "shutdown") != 0) {
+        char peer_err[1024];
+        if (!verify_daemon_peer(fd, peer_err, sizeof(peer_err))) {
+            close(fd);
+            scry_secret_zero(token, sizeof(token));
+            emit_cli_error(cmd.json_output, SCRY_GLASS_ERR_DAEMON_SIGNATURE_MISMATCH, peer_err);
+            scry_cli_command_free(&cmd);
+            return 1;
+        }
+    }
+
     json_t *req = json_object();
     json_object_set_new(req, "v", json_integer(SCRY_IPC_VERSION));
     json_object_set_new(req, "id", json_integer(1));
@@ -321,6 +465,12 @@ int main(int argc, char **argv) {
 
     char *wire = json_dumps(req, JSON_COMPACT);
     json_decref(req);
+    if (wire && has_token) {
+        char *spliced = scry_json_splice_secret(wire, "auth_token", token);
+        free(wire);
+        wire = spliced;
+    }
+    scry_secret_zero(token, sizeof(token));
     if (!wire) {
         close(fd);
         emit_cli_error(cmd.json_output, "ENCODE_ERROR", "failed to encode RPC request");
@@ -328,9 +478,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (scry_ipc_write_line(fd, wire, strlen(wire)) != 0) {
+    size_t wire_len = strlen(wire);
+    int write_rc = scry_ipc_write_line(fd, wire, wire_len);
+    int write_errno = errno;
+    scry_secret_zero(wire, wire_len);
+    if (write_rc != 0) {
         char io_err[256];
-        snprintf(io_err, sizeof(io_err), "failed writing request to scryd: %s", strerror(errno));
+        snprintf(io_err, sizeof(io_err), "failed writing request to scryd: %s", strerror(write_errno));
         free(wire);
         close(fd);
         emit_cli_error(cmd.json_output, "IPC_WRITE_ERROR", io_err);
@@ -341,6 +495,10 @@ int main(int argc, char **argv) {
 
     char *reply_line = NULL;
     int read_timeout = rpc_timeout_ms_for_cmd(cmd.cmd);
+    json_int_t auth_wait = json_integer_value(json_object_get(cmd.args, "auth_wait_ms"));
+    if (auth_wait > 0 && auth_wait + 60000 > read_timeout) {
+        read_timeout = (int)(auth_wait + 60000);
+    }
     ssize_t nread = scry_ipc_read_line(fd, &reply_line, SCRY_MAX_LINE_BYTES, read_timeout);
     int saved_errno = errno;
     close(fd);

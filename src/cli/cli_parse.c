@@ -210,6 +210,54 @@ static bool valid_sandbox(const char *s) {
     return s && (strcmp(s, "deny-default") == 0 || strcmp(s, "observe") == 0);
 }
 
+static int parse_auth_flag(
+    int argc,
+    char **argv,
+    int *idx,
+    json_t *args,
+    bool *handled,
+    char *err,
+    size_t err_size) {
+    const char *arg = argv[*idx];
+    const char *inl = NULL;
+    const char *val = NULL;
+    *handled = true;
+    if (match_flag(arg, "--auth-token", NULL)) {
+        set_err(err, err_size, "--auth-token is not supported; pass --auth-token-fd N or set %s", SCRY_ENV_GLASS_AUTH_TOKEN);
+        return -1;
+    }
+    if (match_flag(arg, "--auth-token-fd", &inl)) {
+        int64_t fd = -1;
+        if (take_val(argc, argv, idx, inl, "--auth-token-fd", &val, err, err_size) != 0) {
+            return -1;
+        }
+        if (parse_i64(val, &fd) != 0 || fd < 0 || fd > INT_MAX) {
+            set_err(err, err_size, "invalid --auth-token-fd '%s'", val);
+            return -1;
+        }
+        json_object_set_new(args, "auth_token_fd", json_integer(fd));
+        return 0;
+    }
+    if (strcmp(arg, "--non-interactive") == 0) {
+        json_object_set_new(args, "non_interactive", json_true());
+        return 0;
+    }
+    if (match_flag(arg, "--auth-wait-ms", &inl)) {
+        int64_t ms = 0;
+        if (take_val(argc, argv, idx, inl, "--auth-wait-ms", &val, err, err_size) != 0) {
+            return -1;
+        }
+        if (parse_i64(val, &ms) != 0 || ms < 0 || (uint64_t)ms > SCRY_GLASS_HOST_MAX_TTL_MS) {
+            set_err(err, err_size, "invalid --auth-wait-ms '%s'", val);
+            return -1;
+        }
+        json_object_set_new(args, "auth_wait_ms", json_integer(ms));
+        return 0;
+    }
+    *handled = false;
+    return 0;
+}
+
 static int parse_action_selector(const char *arg, json_t *args, char *err, size_t err_size) {
     if (!arg || strcmp(arg, "last") == 0) {
         json_object_set_new(args, "action", json_string("last"));
@@ -261,6 +309,13 @@ static int parse_open(int argc, char **argv, json_t *args, char *err, size_t err
         }
         const char *val = NULL;
         const char *inl = NULL;
+        bool auth_handled = false;
+        if (parse_auth_flag(argc, argv, &i, args, &auth_handled, err, err_size) != 0) {
+            goto fail;
+        }
+        if (auth_handled) {
+            continue;
+        }
         if (match_flag(arg, "--stage", &inl)) {
             if (take_val(argc, argv, &i, inl, "--stage", &val, err, err_size) != 0) {
                 goto fail;
@@ -442,6 +497,13 @@ static int parse_stage(int argc, char **argv, json_t *args, char *err, size_t er
     for (int i = 1; i < argc; i++) {
         const char *inl = NULL;
         const char *val = NULL;
+        bool auth_handled = false;
+        if (parse_auth_flag(argc, argv, &i, args, &auth_handled, err, err_size) != 0) {
+            return -1;
+        }
+        if (auth_handled) {
+            continue;
+        }
         if (match_flag(argv[i], "--host", &inl)) {
             if (take_val(argc, argv, &i, inl, "--host", &val, err, err_size) != 0) {
                 return -1;
@@ -568,10 +630,22 @@ static int parse_film(int argc, char **argv, json_t *args, char *err, size_t err
     const char *action = NULL;
     const char *stage = NULL;
     const char *world = NULL;
+    bool live = false;
+    int64_t duration_ms = -1;
     for (int i = 1; i < argc; i++) {
         const char *inl = NULL;
         const char *val = NULL;
-        if (match_flag(argv[i], "--stage", &inl)) {
+        if (strcmp(argv[i], "--live") == 0) {
+            live = true;
+        } else if (match_flag(argv[i], "--duration-ms", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--duration-ms", &val, err, err_size) != 0) {
+                return -1;
+            }
+            if (parse_i64(val, &duration_ms) != 0 || duration_ms < 0 || duration_ms > 10000) {
+                set_err(err, err_size, "invalid --duration-ms '%s' (expected 0..10000)", val);
+                return -1;
+            }
+        } else if (match_flag(argv[i], "--stage", &inl)) {
             if (take_val(argc, argv, &i, inl, "--stage", &val, err, err_size) != 0) {
                 return -1;
             }
@@ -595,8 +669,22 @@ static int parse_film(int argc, char **argv, json_t *args, char *err, size_t err
             return -1;
         }
     }
+    if (live && (action || stage || world)) {
+        set_err(err, err_size, "film --live captures a fresh burst; it cannot take an action id, --stage or --world");
+        return -1;
+    }
+    if (duration_ms >= 0 && !live) {
+        set_err(err, err_size, "film --duration-ms requires --live");
+        return -1;
+    }
     if (parse_action_selector(action, args, err, err_size) != 0) {
         return -1;
+    }
+    if (live) {
+        json_object_set_new(args, "live", json_true());
+    }
+    if (duration_ms >= 0) {
+        json_object_set_new(args, "duration_ms", json_integer(duration_ms));
     }
     if (stage) {
         json_object_set_new(args, "stage", json_string(stage));
@@ -1901,6 +1989,144 @@ static int parse_verify(int argc, char **argv, json_t *args, char *err, size_t e
     return 0;
 }
 
+static bool valid_attach(const char *s) {
+    return s && (strcmp(s, "greybox") == 0 || strcmp(s, "blackbox") == 0);
+}
+
+static bool valid_grant_sandbox(const char *s) {
+    return s && (strcmp(s, "deny-default") == 0 || strcmp(s, "observe") == 0 || strcmp(s, "none") == 0);
+}
+
+static int parse_ms_flag(const char *val, const char *flag, int64_t lo, int64_t hi, int64_t *out, char *err, size_t err_size) {
+    if (parse_i64(val, out) != 0 || *out < lo || *out > hi) {
+        set_err(err, err_size, "invalid %s '%s'", flag, val);
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_host(int argc, char **argv, char *out_cmd, size_t cmd_size, json_t *args, char *err, size_t err_size) {
+    if (argc < 2) {
+        set_err(err, err_size, "host requires status|start|authorize|grants|revoke");
+        return -1;
+    }
+    const char *sub = argv[1];
+    if (strcmp(sub, "status") != 0 && strcmp(sub, "start") != 0 && strcmp(sub, "authorize") != 0 &&
+        strcmp(sub, "grants") != 0 && strcmp(sub, "revoke") != 0) {
+        set_err(err, err_size, "unknown host subcommand '%s' (expected status|start|authorize|grants|revoke)", sub);
+        return -1;
+    }
+    snprintf(out_cmd, cmd_size, "host.%s", sub);
+    const char *target = NULL;
+    const char *attach = "greybox";
+    const char *sandbox = NULL;
+    const char *grant = NULL;
+    bool all = false;
+    bool print_token = false;
+    int64_t token_fd = -1;
+    int64_t ttl = (int64_t)SCRY_GLASS_HOST_DEFAULT_TTL_MS;
+    int64_t wait = -1;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        const char *inl = NULL;
+        const char *val = NULL;
+        bool authorize = strcmp(sub, "authorize") == 0;
+        if (strcmp(sub, "start") == 0 && match_flag(arg, "--app", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--app", &val, err, err_size) != 0) {
+                return -1;
+            }
+            char app_buf[SCRY_MAX_PATH];
+            json_object_set_new(args, "app", json_string(resolve_caller_path(val, true, app_buf, sizeof(app_buf))));
+        } else if ((strcmp(sub, "start") == 0 || authorize) && match_flag(arg, "--wait-ms", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--wait-ms", &val, err, err_size) != 0 ||
+                parse_ms_flag(val, "--wait-ms", 0, (int64_t)SCRY_GLASS_HOST_MAX_TTL_MS, &wait, err, err_size) != 0) {
+                return -1;
+            }
+        } else if (authorize && match_flag(arg, "--target", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--target", &val, err, err_size) != 0) {
+                return -1;
+            }
+            target = val;
+        } else if (authorize && match_flag(arg, "--attach", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--attach", &val, err, err_size) != 0) {
+                return -1;
+            }
+            if (!valid_attach(val)) {
+                set_err(err, err_size, "invalid --attach '%s' (expected greybox|blackbox)", val);
+                return -1;
+            }
+            attach = val;
+        } else if (authorize && match_flag(arg, "--sandbox", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--sandbox", &val, err, err_size) != 0) {
+                return -1;
+            }
+            if (!valid_grant_sandbox(val)) {
+                set_err(err, err_size, "invalid --sandbox '%s' (expected deny-default|observe|none)", val);
+                return -1;
+            }
+            sandbox = val;
+        } else if (authorize && match_flag(arg, "--ttl-ms", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--ttl-ms", &val, err, err_size) != 0 ||
+                parse_ms_flag(val, "--ttl-ms", 1, (int64_t)SCRY_GLASS_HOST_MAX_TTL_MS, &ttl, err, err_size) != 0) {
+                return -1;
+            }
+        } else if (authorize && strcmp(arg, "--print-token") == 0) {
+            print_token = true;
+        } else if (authorize && match_flag(arg, "--token-out-fd", &inl)) {
+            if (take_val(argc, argv, &i, inl, "--token-out-fd", &val, err, err_size) != 0 ||
+                parse_ms_flag(val, "--token-out-fd", 0, INT_MAX, &token_fd, err, err_size) != 0) {
+                return -1;
+            }
+        } else if (strcmp(sub, "revoke") == 0 && strcmp(arg, "--all") == 0) {
+            all = true;
+        } else if (strcmp(sub, "revoke") == 0 && arg[0] != '-' && !grant) {
+            grant = arg;
+        } else {
+            set_err(err, err_size, "unexpected argument '%s' for host %s", arg, sub);
+            return -1;
+        }
+    }
+    if (strcmp(sub, "authorize") == 0) {
+        if (!target || !target[0]) {
+            set_err(err, err_size, "host authorize requires --target <binary>");
+            return -1;
+        }
+        if (!print_token && token_fd < 0) {
+            set_err(err, err_size, "host authorize requires --print-token or --token-out-fd N so the only copy of the token is not discarded");
+            return -1;
+        }
+        if (!sandbox) {
+            sandbox = strcmp(attach, "blackbox") == 0 ? "none" : "deny-default";
+        }
+        if (strcmp(attach, "blackbox") == 0 && strcmp(sandbox, "none") != 0) {
+            set_err(err, err_size, "blackbox grants have no probe sandbox; use --sandbox none");
+            return -1;
+        }
+        char target_buf[SCRY_MAX_PATH];
+        json_object_set_new(args, "target", json_string(resolve_caller_path(target, false, target_buf, sizeof(target_buf))));
+        json_object_set_new(args, "attach_mode", json_string(attach));
+        json_object_set_new(args, "sandbox_mode", json_string(sandbox));
+        json_object_set_new(args, "ttl_ms", json_integer(ttl));
+        json_object_set_new(args, "wait_ms", json_integer(wait >= 0 ? wait : (int64_t)SCRY_GLASS_HOST_AUTH_WAIT_MS));
+        json_object_set_new(args, "print_token", json_boolean(print_token));
+        if (token_fd >= 0) {
+            json_object_set_new(args, "token_out_fd", json_integer(token_fd));
+        }
+    } else if (strcmp(sub, "start") == 0 && wait >= 0) {
+        json_object_set_new(args, "wait_ms", json_integer(wait));
+    } else if (strcmp(sub, "revoke") == 0) {
+        if ((grant && all) || (!grant && !all)) {
+            set_err(err, err_size, "host revoke requires exactly one of <grant-id> or --all");
+            return -1;
+        }
+        if (grant) {
+            json_object_set_new(args, "grant_id", json_string(grant));
+        }
+        json_object_set_new(args, "all", json_boolean(all));
+    }
+    return 0;
+}
+
 int scry_cli_parse_subcommand(
     int argc,
     char **argv,
@@ -2086,6 +2312,8 @@ int scry_cli_parse_argv(
             out->verbose = true;
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             out->show_help = true;
+        } else if (strcmp(arg, "--version") == 0) {
+            out->show_version = true;
         } else if (match_flag(arg, "--session", &inl)) {
             if (take_val(argc, argv, &i, inl, "--session", &val, err_buf, err_size) != 0) {
                 free(sub_argv);
@@ -2125,9 +2353,14 @@ int scry_cli_parse_argv(
         }
     }
 
-    if (out->show_help) {
+    if (out->show_help || (out->show_version && sub_argc == 0)) {
         free(sub_argv);
         return 0;
+    }
+    if (out->show_version) {
+        set_err(err_buf, err_size, "--version takes no command");
+        free(sub_argv);
+        return -1;
     }
     if (sub_argc == 0) {
         set_err(err_buf, err_size, "missing command (use --help for usage)");
@@ -2145,6 +2378,14 @@ int scry_cli_parse_argv(
         out->args = json_object();
         free(sub_argv);
         return 0;
+    }
+
+    if (strcmp(sub_argv[0], "host") == 0) {
+        out->is_local_host = true;
+        out->args = json_object();
+        int host_rc = out->args ? parse_host(sub_argc, sub_argv, out->cmd, sizeof(out->cmd), out->args, err_buf, err_size) : -1;
+        free(sub_argv);
+        return host_rc;
     }
 
     int rc = scry_cli_parse_subcommand(
@@ -2179,19 +2420,27 @@ void scry_cli_print_usage(void) {
         "  --state-dir PATH       Override scry state directory\n"
         "  --socket PATH          Override scryd Unix socket path\n"
         "  --verbose              Show full untruncated diagnostic lines\n"
+        "  --version              Print the scry version and exit\n"
         "  -h, --help             Show this help text\n"
         "\n"
         "Session & Lifecycle:\n"
         "  open <binary> [--stage layout|glass] [--host vm|local] [--world PATH]\n"
         "       [--probe-dylib PATH|none] [--env NAME=VALUE]... [--ttl-ms N]\n"
-        "       [--sandbox deny-default|observe] [--handshake-timeout-ms N] [-- <target_args...>]\n"
+        "       [--sandbox deny-default|observe] [--handshake-timeout-ms N]\n"
+        "       [--auth-token-fd N] [--non-interactive] [--auth-wait-ms MS] [-- <target_args...>]\n"
         "  reload [--build \"<cmd>\"] [--replay]\n"
         "  redo | status | close [--all] | doctor | ping | shutdown | daemon-stop\n"
-        "  stage layout|glass [--host vm|local]\n"
+        "  stage layout|glass [--host vm|local] [--auth-token-fd N] [--non-interactive] [--auth-wait-ms MS]\n"
+        "\n"
+        "Scry.app Glass host (local Glass sessions; tokens come from --auth-token-fd or $SCRY_GLASS_AUTH_TOKEN):\n"
+        "  host status | host start [--app PATH] [--wait-ms MS]\n"
+        "  host authorize --target <binary> [--attach greybox|blackbox] [--sandbox deny-default|observe|none]\n"
+        "       [--ttl-ms MS] [--wait-ms MS] (--print-token | --token-out-fd N)\n"
+        "  host grants | host revoke (<grant-id> | --all)\n"
         "\n"
         "Perceive & Evidence:\n"
         "  see [@REF] [-i] [--diff] | look [@REF] [--annotate] [--raw] [--out PATH]\n"
-        "  film [ACTION_ID|last] [--stage layout|glass] [--world \"...\"]\n"
+        "  film [ACTION_ID|last] [--stage layout|glass] [--world \"...\"] | film --live [--duration-ms MS]\n"
         "  zoom @REF [--scale 4|8] [--grid] | diff <imgA> <imgB>\n"
         "  matrix --axes a,b,c [--presets p1,p2] | measure @REF [@REF2]\n"
         "  why [ACTION_ID|last] | trace [ACTION_ID|last] [--filter ipc,layout,ca,stalls,world]\n"

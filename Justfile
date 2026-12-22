@@ -214,6 +214,20 @@ test-packaging *args:
     set -euo pipefail
     exec '{{justfile_directory()}}/tests/packaging/run.sh' ${@+"$@"}
 
+[doc("Verify an installed Scry.app (--app, --allow-adhoc, --check-path, --check-host, --json, --verbose)")]
+[positional-arguments]
+verify-macos-install *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec '{{justfile_directory()}}/packaging/macos/verify-install.sh' ${@+"$@"}
+
+[doc("Opt-in local Glass proof against Scry.app (--phase mismatch|live|all, --allow-live-host-proof)")]
+[positional-arguments]
+test-glass-local-proof *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec '{{justfile_directory()}}/tests/glass/run_local_proof.sh' ${@+"$@"}
+
 [doc("Run all pure Tier 1 test suites")]
 [positional-arguments]
 test *args:

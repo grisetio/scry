@@ -55,6 +55,7 @@ extern "C" {
 #define SCRY_GLASS_ERR_HID_FAILED "HID_INPUT_FAILED"
 #define SCRY_GLASS_ERR_UNSUPPORTED "UNSUPPORTED_OPERATION"
 #define SCRY_GLASS_ERR_INVALID_ARG "INVALID_ARGUMENT"
+#define SCRY_GLASS_ERR_CANCELLED "SESSION_CANCELLED"
 
 #define SCRY_VM_ERR_CONCURRENCY_LIMIT "VM_CONCURRENCY_LIMIT"
 #define SCRY_VM_ERR_UNSUPPORTED "VM_UNSUPPORTED"
@@ -297,6 +298,8 @@ int scry_glass_lease_release(
     size_t msg_cap
 );
 void scry_glass_lease_force_release(ScryGlassLease *lease);
+bool scry_glass_lease_expire_if_due(ScryGlassLease *lease, uint64_t now_ns);
+void scry_glass_lease_clamp_expiry(ScryGlassLease *lease, uint64_t max_expires_ns);
 
 int scry_glass_translate_sandbox_mode(const char *daemon_mode, char *probe_mode_out, size_t out_cap);
 int scry_glass_translate_world_map_json(
