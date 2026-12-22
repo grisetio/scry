@@ -604,7 +604,7 @@ static json_t *dispatch(ScryGlassEngine *eng, const char *op, json_t *params, bo
         return with_fidelity(d, scry_glass_ax_resize(d, params, code, cc, msg, mc));
     }
     if (!strcmp(op, "modal")) return with_fidelity(d, op_modal(d, params, code, cc, msg, mc));
-    if (!strcmp(op, "clock") || !strcmp(op, "metrics")) return op_probe_forward(d, op, params, code, cc, msg, mc);
+    if (!strcmp(op, "clock") || !strcmp(op, "metrics")) return with_fidelity(d, op_probe_forward(d, op, params, code, cc, msg, mc));
     if (!strncmp(op, "lease.", 6)) return op_lease(d, op, params, code, cc, msg, mc);
     if (!strcmp(op, "attach")) return op_attach(d, params, code, cc, msg, mc);
     if (!strcmp(op, "quit")) {
