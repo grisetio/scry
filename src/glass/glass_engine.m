@@ -1282,7 +1282,18 @@ int scry_glass_engine_attach_target(
         }
     }
     if (!scry_glass_session_gate(d, code, cc, msg, mc)) goto unbind;
-    if (d->tcc.accessibility) (void)scry_glass_ax_focus_target(d);
+    if (d->tcc.accessibility && scry_glass_ax_focus_target(d) == 0) {
+        uint64_t deadline = scry_glass_now_monotonic_ns() + 150ULL * 1000000ULL;
+        while (scry_glass_focused_pid() != target_pid && scry_glass_now_monotonic_ns() < deadline) {
+            if (fd_readable(cancel_wake_fd)) {
+                internal_cancel(d, SCRY_GLASS_ERR_CANCELLED, "attach cancelled by the host");
+                break;
+            }
+            struct pollfd pfd = {.fd = cancel_wake_fd, .events = POLLIN};
+            poll(cancel_wake_fd >= 0 ? &pfd : NULL, cancel_wake_fd >= 0 ? 1 : 0, 15);
+        }
+        if (!scry_glass_session_gate(d, code, cc, msg, mc)) goto unbind;
+    }
     scry_glass_resolve_capture_rect(d);
     scry_glass_display_query(d);
     eng->attached = true;

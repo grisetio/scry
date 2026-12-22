@@ -548,17 +548,25 @@ int scry_glass_ax_focus_target(ScryGlassDaemon *d) {
     pid_t pid = scry_glass_resolve_target(d);
     if (pid <= 0) return -1;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    bool activated = app && [app activateWithOptions:NSApplicationActivateAllWindows];
+    bool activated = false;
+    if (app) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        activated = [app activateWithOptions:NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
     if (!AXIsProcessTrusted()) return activated ? 0 : -1;
     AXUIElementRef ax = create_app_element(pid);
+    bool front = AXUIElementSetAttributeValue(ax, kAXFrontmostAttribute, kCFBooleanTrue) == kAXErrorSuccess;
     AXUIElementRef win = copy_target_window(ax);
     if (win) {
+        scry_glass_ax_set_timeout(win);
         AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
         AXUIElementPerformAction(win, kAXRaiseAction);
         CFRelease(win);
     }
     CFRelease(ax);
-    return activated || win ? 0 : -1;
+    return activated || front || win ? 0 : -1;
 }
 
 pid_t scry_glass_focused_pid(void) {
