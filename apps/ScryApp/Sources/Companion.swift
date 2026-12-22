@@ -43,6 +43,7 @@ final class Companion {
     private(set) var now: UInt64 = 0
     @ObservationIgnored private var simulated: AuthStore?
     @ObservationIgnored var statusChanged: (() -> Void)?
+    @ObservationIgnored var consentApproved: (() -> Void)?
 
     init(preview: Preview?, service: GlassHostService?) {
         self.service = service
@@ -85,6 +86,9 @@ final class Companion {
         service?.decide(id, kind: kind)
         simulated?.decide(id, kind: kind)
         refreshHost()
+        if kind != nil && permissions.preview == nil && authorization.pending.isEmpty {
+            consentApproved?()
+        }
     }
 
     func revoke(_ id: String?) {
@@ -289,11 +293,17 @@ final class ScryApplication: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if let service = model.service {
             installStatusItem()
             model.statusChanged = { [weak self] in self?.updateStatus() }
+            model.consentApproved = { [weak self] in self?.hideWindow() }
             service.onChange = { [weak self] in
                 guard let self else { return }
                 let previous = self.model.authorization.pending.first?.id
+                let hadActive = self.model.authorization.active != nil
                 self.model.refreshHost()
-                if let id = self.model.authorization.pending.first?.id, id != previous { self.openWindow() }
+                if let id = self.model.authorization.pending.first?.id, id != previous {
+                    self.openWindow()
+                } else if !hadActive && self.model.authorization.active != nil && self.model.authorization.pending.isEmpty {
+                    self.hideWindow()
+                }
             }
             let workspace = NSWorkspace.shared.notificationCenter
             for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
@@ -355,6 +365,12 @@ final class ScryApplication: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+    }
+
+    private func hideWindow() {
+        window.orderOut(nil)
+        model.setVisible(false)
+        NSApp.deactivate()
     }
 
     @objc private func stopActive() { model.stopSession() }

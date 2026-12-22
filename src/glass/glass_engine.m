@@ -1282,6 +1282,7 @@ int scry_glass_engine_attach_target(
         }
     }
     if (!scry_glass_session_gate(d, code, cc, msg, mc)) goto unbind;
+    if (d->tcc.accessibility) (void)scry_glass_ax_focus_target(d);
     scry_glass_resolve_capture_rect(d);
     scry_glass_display_query(d);
     eng->attached = true;

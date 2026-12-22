@@ -222,6 +222,7 @@ jhas() {
     return 1
 }
 is_json() { [[ -s "$1" && "$(jtype "$1" result)" == dictionary ]]; }
+receipt_ok() { [[ "$rc" -eq 0 || "$rc" -eq 1 ]] && is_json "$1" && jtrue "$1" ok; }
 code_of() { jraw "$1" error.code; }
 fail_closed_code() {
     case "$1" in
@@ -251,7 +252,7 @@ refused_without_launch() {
         for p in $leaked; do spawned+=("$p"); done
         step fail "$name" "left a running target process ($leaked) after the refused open"
     fi
-    if [[ "$rc" -eq 0 ]]; then
+    if [[ "$rc" -eq 0 ]] || jtrue "$file" ok; then
         step fail "$name" "open succeeded; expected a fail-closed refusal"
         return 1
     elif [[ -n "$expect" && "$code" == "$expect" ]]; then
@@ -442,8 +443,8 @@ new_state live1
 s1=$state
 before=$(pids_of "$fixture" | tr '\n' ' ')
 receipt_token open 120 "$scry" --json --state-dir "$s1" --session "$session" open "$fixture" --stage glass --host local --non-interactive --sandbox deny-default
-if [[ "$rc" -ne 0 ]]; then
-    step fail open "exit $rc, code $(code_of "$(R open)"): $(jraw "$(R open)" error.message)"
+if ! receipt_ok "$(R open)" || ! jtrue "$(R open)" result.data.running; then
+    step fail open "exit $rc, ok=$(jraw "$(R open)" ok), code $(code_of "$(R open)"): $(jraw "$(R open)" error.message)"
     exit 1
 fi
 open_grant_id=$(jraw "$(R open)" result.data.glass_host.grant_id)
@@ -453,7 +454,7 @@ step ok open "local Glass session on $fixture (grant=${grant_id:-unknown}, targe
 
 see_ok() {
     receipt "$1" 60 "$scry" --json --state-dir "$s1" --session "$session" see
-    [[ "$rc" -eq 0 ]] && is_json "$(R "$1")"
+    receipt_ok "$(R "$1")"
 }
 
 if see_ok see; then
@@ -477,7 +478,7 @@ marker=$work/r/film.marker
 : >"$marker"
 receipt film 60 "$scry" --json --state-dir "$s1" --session "$session" film --live --duration-ms 600
 f=$(R film)
-if [[ "$rc" -ne 0 ]] || ! is_json "$f"; then
+if ! receipt_ok "$f"; then
     step fail film "exit $rc, code $(code_of "$f"): $(jraw "$f" error.message)"
 else
     frames=$(jcount "$f" result.data.frames)
@@ -511,7 +512,7 @@ fi
 
 receipt look 60 "$scry" --json --state-dir "$s1" --session "$session" look
 f=$(R look)
-if [[ "$rc" -eq 0 ]] && is_json "$f"; then
+if receipt_ok "$f"; then
     png=$(jraw "$f" result.data.frame.path)
     caps=
     for c in layer_pixels composited_glass; do jhas "$f" result.fidelity.verified "$c" || caps+="$c "; done
@@ -530,7 +531,7 @@ act() {
     receipt "$name" 60 "$scry" --json --state-dir "$s1" --session "$session" "$@"
     local f
     f=$(R "$name")
-    if [[ "$rc" -ne 0 ]] || ! is_json "$f"; then
+    if ! receipt_ok "$f"; then
         step fail "$name" "exit $rc, code $(code_of "$f"): $(jraw "$f" error.message)"
         return 0
     fi
@@ -551,7 +552,7 @@ act type scry-local-proof type id:editor scry-local-proof
 
 receipt verdict 60 "$scry" --json --state-dir "$s1" --session "$session" verdict
 f=$(R verdict)
-if [[ "$rc" -eq 0 ]] && is_json "$f" && [[ "$(jcount "$f" result.fidelity.verified)" -gt 0 ]]; then
+if receipt_ok "$f" && [[ "$(jcount "$f" result.fidelity.verified)" -gt 0 ]]; then
     step ok verdict "verified=[$(jlist "$f" result.fidelity.verified)]"
     step gap verdict.unverified "[$(jlist "$f" result.fidelity.unverified)]"
 else
@@ -591,13 +592,13 @@ fi
 token=
 receipt revoked-see 60 "$scry" --json --state-dir "$s1" --session "$session" see
 code=$(code_of "$(R revoked-see)")
-if [[ "$rc" -ne 0 && "$code" == HOST_AUTH_REVOKED ]]; then
+if [[ "$rc" -ne 0 ]] && ! jtrue "$(R revoked-see)" ok && [[ "$code" == HOST_AUTH_REVOKED ]]; then
     step ok revoked-see "refused with HOST_AUTH_REVOKED"
 else
     step fail revoked-see "exit $rc, code '${code:-none}'; expected HOST_AUTH_REVOKED"
 fi
 receipt close 60 "$scry" --json --state-dir "$s1" --session "$session" close
-if [[ "$rc" -eq 0 ]]; then step ok close "session closed"; else step gap close "close exited $rc (code $(code_of "$(R close)"))"; fi
+if receipt_ok "$(R close)"; then step ok close "session closed"; else step gap close "close exited $rc (code $(code_of "$(R close)"))"; fi
 
 released=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
