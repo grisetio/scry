@@ -253,24 +253,82 @@ static pid_t spawn_logged(char *const argv[], char *const env[], const char *pat
     if (log < 0) return -1;
     int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (input < 0) {
+        int saved = errno;
         close(log);
+        errno = saved;
+        return -1;
+    }
+    int exec_pipe[2];
+    if (pipe(exec_pipe) < 0) {
+        int saved = errno;
+        close(input);
+        close(log);
+        errno = saved;
+        return -1;
+    }
+    if (fcntl(exec_pipe[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) < 0) {
+        int saved = errno;
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
+        close(input);
+        close(log);
+        errno = saved;
         return -1;
     }
     pid_t pid = fork();
+    if (pid < 0) {
+        int saved = errno;
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
+        close(input);
+        close(log);
+        errno = saved;
+        return -1;
+    }
     if (pid == 0) {
+        close(exec_pipe[0]);
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         if (dup2(input, STDIN_FILENO) < 0 || dup2(log, STDOUT_FILENO) < 0 ||
-            dup2(log, STDERR_FILENO) < 0) _exit(126);
+            dup2(log, STDERR_FILENO) < 0) {
+            int err = errno ? errno : EIO;
+            (void)write(exec_pipe[1], &err, sizeof(err));
+            _exit(126);
+        }
         if (env) execve(argv[0], argv, env);
         else execv(argv[0], argv);
+        int err = errno ? errno : ENOEXEC;
         const char message[] = "scryd: exec failed\n";
-        write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)write(exec_pipe[1], &err, sizeof(err));
         _exit(127);
     }
+    close(exec_pipe[1]);
     close(input);
     close(log);
+    int child_err = 0;
+    unsigned char *dst = (unsigned char *)&child_err;
+    size_t got = 0;
+    bool read_err = false;
+    while (got < sizeof(child_err)) {
+        ssize_t n = read(exec_pipe[0], dst + got, sizeof(child_err) - got);
+        if (n > 0) got += (size_t)n;
+        else if (n == 0) break;
+        else if (errno != EINTR) {
+            child_err = errno;
+            read_err = true;
+            break;
+        }
+    }
+    close(exec_pipe[0]);
+    if (got > 0 || read_err) {
+        if (read_err) kill(pid, SIGKILL);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        errno = (read_err || got == sizeof(child_err)) && child_err ? child_err : EIO;
+        return -1;
+    }
     return pid;
 }
 
@@ -329,8 +387,9 @@ bool spawn_target(Action *a) {
         argv[n++] = (char *)str(options, "binary", "");
         for (size_t i = 0; i < json_array_size(args); i++)
             argv[n++] = (char *)json_string_value(json_array_get(args, i));
-        s->pid = spawn_logged(argv, env, s->log);
-        ok = s->pid > 0;
+        pid_t pid = spawn_logged(argv, env, s->log);
+        if (pid > 0) s->pid = pid;
+        else ok = false;
     }
     int saved = errno;
     for (size_t i = 0; i < owned; i++) free(env[i]);
