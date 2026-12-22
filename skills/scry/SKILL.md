@@ -171,7 +171,7 @@ Always run `scry verdict` before reporting pass or coverage claims. A capability
 | `stage=layout` | Local host, zero TCC, offscreen `(-20000,-20000)` window, in-process `NSEvent`, `layer` or self-PID `scstream` capture, virtual clock | `geometry`, `semantics`, `ca_commits`, `schedule`, `layer_pixels`, `modals` | `composited_glass`, `live_backdrop`, `hid_routing`, `real_popover`, `statusbar`, `promotion_120hz` |
 | `stage=glass` | Disposable macOS VM (`--host vm`, default) or leased host (`--host local`), `CGEventPost` HID input, 60/120 Hz `SCStream` display scanout, live WindowServer compositing | All 12 capabilities when exercised and observed | Any capability not exercised in the session (for example `promotion_120hz` on a 60 Hz display) |
 
-Escalate from `stage=layout` to `stage=glass` (`scry stage glass --host vm`, `scry stage glass --host local`, or `scry verify tests/<name>.scry --stage glass [--host local]`) whenever a change touches behind-window vibrancy or Liquid Glass, active window accent chrome, `NSStatusBar` crowding, `NSPopover` window attachment and animations, physical HID focus routing, or continuous 60/120 Hz scanout. Never claim an `UNVERIFIED` capability passed; report the gap from `scry verdict` verbatim.
+Escalate from `stage=layout` to `stage=glass` (`scry stage glass --host vm`, `scry stage glass --host local`, or `scry verify tests/<name>.scry --stage glass`) whenever a change touches behind-window vibrancy or Liquid Glass, active window accent chrome, `NSStatusBar` crowding, `NSPopover` window attachment and animations, physical HID focus routing, or continuous 60/120 Hz scanout. Never claim an `UNVERIFIED` capability passed; report the gap from `scry verdict` verbatim.
 
 ## Recipes
 
